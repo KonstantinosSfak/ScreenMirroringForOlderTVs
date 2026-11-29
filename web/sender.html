@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Beam – Sender</title>
+  <style>
+    [hidden] { display: none !important; }
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 16px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input { font-size: 20px; width: 5ch; padding: 6px 8px; letter-spacing: 4px; }
+    button { font-size: 16px; padding: 10px 18px; cursor: pointer; }
+    video { width: 100%; margin-top: 16px; background: #000; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Beam</h1>
+  <div class="row">
+    <label for="code">TV code</label>
+    <input id="code" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off">
+    <button id="share">Share my screen</button>
+    <button id="stop" hidden>Stop</button>
+  </div>
+  <p id="status">Type the code shown on your TV.</p>
+  <video id="preview" autoplay muted playsinline></video>
+
+  <script>
+    const codeInput = document.getElementById("code");
+    const shareBtn = document.getElementById("share");
+    const stopBtn = document.getElementById("stop");
+    const statusEl = document.getElementById("status");
+    const preview = document.getElementById("preview");
+
+    let ws = null;      // phone line to the Go server
+    let pc = null;      // WebRTC connection to the TV (carries the video)
+    let stream = null;  // the captured screen
+    let answerTimer = null;
+
+    shareBtn.addEventListener("click", startSharing);
+    stopBtn.addEventListener("click", stopSharing);
+
+    async function startSharing() {
+      const code = codeInput.value.trim();
+      shareBtn.disabled = true;  // stop double-clicks while we work
+
+      // 1. Check that a TV has this code.
+      let res;
+      try {
+        res = await fetch(`/join/${encodeURIComponent(code)}`);
+      } catch {
+        statusEl.textContent = "Can't reach the Beam server. Is it running?";
+        shareBtn.disabled = false;
+        return;
+      }
+      if (!res.ok) {
+        statusEl.textContent = "No TV with that code. Check the number on your TV.";
+        shareBtn.disabled = false;
+        return;
+      }
+
+      // 2. Capture the screen.
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      } catch (err) {
+        statusEl.textContent = "Sharing was cancelled.";
+        return;
+      } finally {
+        shareBtn.disabled = false;
+      }
+      preview.srcObject = stream;
+      stream.getVideoTracks()[0].addEventListener("ended", stopSharing);
+      shareBtn.hidden = true;
+      stopBtn.hidden = false;
+      statusEl.textContent = "Connecting to the TV…";
+
+      // 3. Open the phone line and sit in the laptop seat.
+      ws = new WebSocket(`ws://${location.host}/ws/${encodeURIComponent(code)}?role=laptop`);
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "answer" && pc) {
+          clearTimeout(answerTimer);
+          pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).catch(console.error);
+        }
+        if (msg.type === "bye" && stream) {
+          stopSharing();
+          statusEl.textContent = "The TV page closed. Type the new code from the TV.";
+        }
+      };
+      ws.onclose = () => {
+        if (stream) statusEl.textContent = "Lost connection to the server.";
+      };
+      ws.onopen = () => sendOffer().catch(console.error);
+    }
+
+    // Make an "offer" (a description of the video we want to send) and send it to the TV.
+    async function sendOffer() {
+      const peer = new RTCPeerConnection();
+      pc = peer;
+      stream.getTracks().forEach((track) => peer.addTrack(track, stream));
+
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === "connected") statusEl.textContent = "Your screen is on the TV!";
+        if (peer.connectionState === "failed" && peer === pc) {
+          stopSharing();
+          statusEl.textContent = "Lost the TV. Check the code and share again.";
+        }
+      };
+
+      await peer.setLocalDescription(await peer.createOffer());
+      await waitForNetworkInfo(peer);
+      if (peer !== pc) return;  // you pressed Stop while we were waiting
+      ws.send(JSON.stringify({ type: "offer", sdp: peer.localDescription.sdp }));
+
+      answerTimer = setTimeout(() => {
+        statusEl.textContent = "The TV didn't answer. Is the Beam TV page still open?";
+      }, 10000);
+    }
+
+    // WebRTC needs a moment to find this device's network addresses.
+    // We wait for that (max 3 seconds) so we can send everything in one message.
+    function waitForNetworkInfo(peer) {
+      return new Promise((resolve) => {
+        if (peer.iceGatheringState === "complete") return resolve();
+        peer.addEventListener("icegatheringstatechange", () => {
+          if (peer.iceGatheringState === "complete") resolve();
+        });
+        setTimeout(resolve, 3000);
+      });
+    }
+
+    function stopSharing() {
+      clearTimeout(answerTimer);
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "bye" }));
+      if (ws) ws.close();
+      if (pc) pc.close();
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      ws = pc = stream = null;
+
+      preview.srcObject = null;
+      shareBtn.hidden = false;
+      stopBtn.hidden = true;
+      statusEl.textContent = "Stopped sharing.";
+    }
+  </script>
+</body>
+</html>

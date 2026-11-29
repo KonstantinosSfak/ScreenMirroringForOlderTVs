@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Beam – TV</title>
+  <style>
+    [hidden] { display: none !important; }
+    html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: system-ui, sans-serif; }
+    #waiting { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; text-align: center; }
+    #code { font-size: 96px; font-weight: bold; letter-spacing: 16px; color: #3cc5b9; }
+    #status { opacity: 0.7; }
+    #screen { width: 100%; height: 100%; object-fit: contain; background: #000; }
+    #sound { position: fixed; bottom: 16px; right: 16px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="waiting">
+    <div>On your laptop, open Beam and type this code:</div>
+    <div id="code">····</div>
+    <div id="status">Connecting…</div>
+  </div>
+  <video id="screen" autoplay muted playsinline hidden></video>
+  <button id="sound" hidden>Turn sound on</button>
+
+  <script>
+    const waitingEl = document.getElementById("waiting");
+    const codeEl = document.getElementById("code");
+    const statusEl = document.getElementById("status");
+    const screenEl = document.getElementById("screen");
+    const soundBtn = document.getElementById("sound");
+
+    let ws = null;  // phone line to the Go server
+    let pc = null;  // WebRTC connection to the laptop (carries the video)
+
+    start();
+
+    async function start() {
+      // 1. Ask the server for a code.
+      const res = await fetch("/code");
+      const { code } = await res.json();
+
+      // 2. Open the phone line and sit in the TV seat.
+      ws = new WebSocket(`ws://${location.host}/ws/${code}?role=tv`);
+      ws.onopen = () => {
+        codeEl.textContent = code;
+        statusEl.textContent = "Waiting for a laptop…";
+      };
+      ws.onclose = () => {
+        codeEl.textContent = "····";  // the old code no longer works
+        statusEl.textContent = "Lost connection to the server. Refresh the page.";
+      };
+
+      // 3. React to messages from the laptop.
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "offer") answerLaptop(msg.sdp).catch(console.error);
+        if (msg.type === "bye") showScreen(false);
+      };
+    }
+
+    // The laptop sent an "offer": a description of the video it wants to send.
+    // We reply with an "answer" that says "OK, send it to me like this".
+    async function answerLaptop(offerSdp) {
+      if (pc) pc.close();
+      const peer = new RTCPeerConnection();
+      pc = peer;
+
+      // The video (and sound) will arrive through this.
+      peer.ontrack = (e) => {
+        if (screenEl.srcObject !== e.streams[0]) screenEl.srcObject = e.streams[0];
+      };
+
+      // Show the video only once we're really connected.
+      // Go back to the code if the connection breaks.
+      peer.onconnectionstatechange = () => {
+        if (peer !== pc) return;
+        if (peer.connectionState === "connected") showScreen(true);
+        if (peer.connectionState === "failed") showScreen(false);
+      };
+
+      statusEl.textContent = "Connecting…";
+      await peer.setRemoteDescription({ type: "offer", sdp: offerSdp });
+      await peer.setLocalDescription(await peer.createAnswer());
+      await waitForNetworkInfo(peer);
+      if (peer !== pc) return;  // the laptop left or called again while we waited
+      ws.send(JSON.stringify({ type: "answer", sdp: peer.localDescription.sdp }));
+    }
+
+    // WebRTC needs a moment to find this device's network addresses.
+    // We wait for that (max 3 seconds) so we can send everything in one message.
+    function waitForNetworkInfo(peer) {
+      return new Promise((resolve) => {
+        if (peer.iceGatheringState === "complete") return resolve();
+        peer.addEventListener("icegatheringstatechange", () => {
+          if (peer.iceGatheringState === "complete") resolve();
+        });
+        setTimeout(resolve, 3000);
+      });
+    }
+
+    function showScreen(on) {
+      waitingEl.hidden = on;
+      screenEl.hidden = !on;
+      soundBtn.hidden = !on || !screenEl.muted;
+      if (!on) {
+        if (pc) pc.close();
+        pc = null;
+        screenEl.srcObject = null;
+        statusEl.textContent = ws && ws.readyState === WebSocket.OPEN
+          ? "Waiting for a laptop…"
+          : "Lost connection to the server. Refresh the page.";
+      }
+    }
+
+    // Browsers only allow sound after you click something on the page.
+    soundBtn.addEventListener("click", () => {
+      screenEl.muted = false;
+      soundBtn.hidden = true;
+    });
+  </script>
+</body>
+</html>
