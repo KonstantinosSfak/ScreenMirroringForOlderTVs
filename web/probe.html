@@ -1,0 +1,103 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Beam – TV check</title>
+  <style>
+    body { margin: 0; padding: 40px 60px; background: #0d1417; color: #e7f2f1; font-family: sans-serif; font-size: 22px; }
+    h1 { margin: 0 0 10px; font-size: 44px; color: #3cc5b9; }
+    #status { font-size: 30px; margin-bottom: 24px; }
+    table { border-collapse: collapse; }
+    td { padding: 4px 18px 4px 0; vertical-align: top; }
+    .yes { color: #6ee7a8; } .no { color: #ff8a7a; }
+  </style>
+</head>
+<body>
+  <h1>Beam TV check</h1>
+  <div id="status">Checking what this TV can do…</div>
+  <table id="results"></table>
+
+  <script>
+    // Deliberately old-style JavaScript (no arrow functions, let/const, fetch,
+    // promises or template strings) so it runs on very old TV browsers.
+    var results = {};
+    var table = document.getElementById("results");
+
+    function row(name, value) {
+      results[name] = value;
+      var tr = document.createElement("tr");
+      var a = document.createElement("td"); a.appendChild(document.createTextNode(name));
+      var b = document.createElement("td"); b.appendChild(document.createTextNode(String(value)));
+      if (value === true || value === "yes") b.className = "yes";
+      if (value === false || value === "no" || value === "") b.className = "no";
+      tr.appendChild(a); tr.appendChild(b); table.appendChild(tr);
+    }
+    function supportsSyntax(code) { try { new Function(code); return true; } catch (e) { return false; } }
+
+    row("browser", navigator.userAgent);
+    row("screen", screen.width + "x" + screen.height + " (page " + window.innerWidth + "x" + window.innerHeight + ")");
+
+    // JavaScript features our normal TV page uses.
+    row("arrow functions", supportsSyntax("var f = () => 1;"));
+    row("async/await", supportsSyntax("async function f() { await 1; }"));
+    row("Promise", typeof Promise !== "undefined");
+    row("fetch", typeof fetch !== "undefined");
+    row("WebSocket", typeof WebSocket !== "undefined");
+
+    // WebRTC (the low-delay video technology Beam uses).
+    var RTC = window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection;
+    row("WebRTC", RTC ? (window.RTCPeerConnection ? "yes" : "prefixed only") : "no");
+    row("WebRTC ontrack", !!(RTC && "ontrack" in RTC.prototype));
+    if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
+      var seen = {}, list = [];
+      var caps = RTCRtpReceiver.getCapabilities("video").codecs;
+      for (var i = 0; i < caps.length; i++) { var m = caps[i].mimeType; if (!seen[m]) { seen[m] = 1; list.push(m.replace("video/", "")); } }
+      row("WebRTC video formats", list.join(", "));
+    }
+
+    // Other ways to play live video, in case WebRTC is missing.
+    var MS = window.MediaSource || window.WebKitMediaSource;
+    row("Media Source (live video over WebSocket)", !!MS);
+    if (MS && MS.isTypeSupported) {
+      row("  H.264 + AAC", MS.isTypeSupported('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'));
+      row("  H.264 High 1080p", MS.isTypeSupported('video/mp4; codecs="avc1.640028"'));
+      row("  VP8 (WebM)", MS.isTypeSupported('video/webm; codecs="vp8"'));
+      row("  VP9 (WebM)", MS.isTypeSupported('video/webm; codecs="vp9"'));
+    }
+    var v = document.createElement("video");
+    row("HLS streaming", v.canPlayType("application/vnd.apple.mpegurl") || "no");
+    row("MP4 video", v.canPlayType('video/mp4; codecs="avc1.42E01E"') || "no");
+
+    // Try a real WebSocket connection to the Beam server.
+    function testWebSocket(done) {
+      if (typeof WebSocket === "undefined") { row("WebSocket to Beam", "no"); return done(); }
+      var finished = false;
+      var finish = function (value) { if (!finished) { finished = true; row("WebSocket to Beam", value); done(); } };
+      try {
+        var ws = new WebSocket("ws://" + location.host + "/probe/ws");
+        ws.onopen = function () { ws.send("hello"); };
+        ws.onmessage = function () { ws.close(); finish("yes"); };
+        ws.onerror = function () { finish("no"); };
+        setTimeout(function () { finish("no (timeout)"); }, 5000);
+      } catch (e) { finish("no (" + e.message + ")"); }
+    }
+
+    // Send everything back to the Beam server, so it can be read on the laptop.
+    function report() {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", "/probe", true);
+      xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState === 4) {
+          document.getElementById("status").innerHTML = xhr.status === 200
+            ? "Done! The results were sent to the laptop. You can close this page."
+            : "Done, but sending to the laptop failed (" + xhr.status + ").";
+        }
+      };
+      xhr.send(JSON.stringify(results));
+    }
+
+    testWebSocket(report);
+  </script>
+</body>
+</html>

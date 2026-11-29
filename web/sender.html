@@ -34,6 +34,7 @@
     let pc = null;      // WebRTC connection to the TV (carries the video)
     let stream = null;  // the captured screen
     let answerTimer = null;
+    let frames = null;  // compatibility mode (pictures + sound), for TVs without WebRTC
 
     // The relay on the Beam server, used when laptop and TV can't reach each other directly.
     const turnHost = location.hostname === "localhost" ? "127.0.0.1" : location.hostname;
@@ -70,8 +71,11 @@
         // suppressLocalAudioPlayback: the shared tab goes quiet on the laptop,
         // so its sound only plays on the TV (like AirPlay).
         // The other three turn off "phone call" filters that would spoil music.
+        // The 1920x1080 hint: when a video in the shared tab goes fullscreen,
+        // Chrome makes it exactly TV-shaped (16:9), even on 16:10 laptops, so it
+        // fills the whole TV with no black bars.
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
+          video: { width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: {
             suppressLocalAudioPlayback: true,
             echoCancellation: false,
@@ -92,20 +96,28 @@
       statusEl.textContent = "Connecting to the TV…";
 
       // 3. Open the phone line and sit in the laptop seat.
-      ws = new WebSocket(`ws://${location.host}/ws/${encodeURIComponent(code)}?role=laptop`);
+      const mine = ws = new WebSocket(`ws://${location.host}/ws/${encodeURIComponent(code)}?role=laptop`);
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data);
         if (msg.type === "answer" && pc) {
           clearTimeout(answerTimer);
           pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).catch(console.error);
         }
+        if (msg.type === "frames" && stream && !frames) {
+          clearTimeout(answerTimer);
+          if (msg.mode === "movie") startMovie(msg); else startFrames(msg);
+        }
+        if (msg.type === "ack" && frames) frames.ack();
+        if (msg.type === "catchup" && frames && frames.catchup) frames.catchup(msg.ms);
         if (msg.type === "bye" && stream) {
           stopSharing();
           statusEl.textContent = "The TV page closed. Type the new code from the TV.";
         }
       };
       ws.onclose = () => {
-        if (stream) statusEl.textContent = "Lost connection to the server.";
+        if (ws !== mine || !stream) return;  // an old connection, or we already stopped
+        stopSharing();
+        statusEl.textContent = "Lost connection to the server.";
       };
       ws.onopen = () => sendOffer().catch(console.error);
     }
@@ -148,6 +160,7 @@
 
     function stopSharing() {
       clearTimeout(answerTimer);
+      if (frames) { frames.stop(); frames = null; }
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "bye" }));
       if (ws) ws.close();
       if (pc) pc.close();
@@ -159,6 +172,438 @@
       stopBtn.hidden = true;
       statusEl.textContent = "Stopped sharing.";
     }
+
+    // ---------------- Compatibility mode, for TVs whose browser has no WebRTC ----------------
+    // The TV replied {"type":"frames", width, height} instead of an answer.
+    // We send the screen as JPEG pictures and the sound as raw samples over the
+    // WebSocket. Binary messages, first byte: 1 = picture, 2 = sound.
+    //   picture: [1][picture number, 4 bytes][JPEG]
+    //   sound:   [2][16-bit stereo samples at 48 kHz, 20 ms per message]
+    // The TV answers each picture with {"type":"ack"} once it's on screen. We
+    // never have more than 2 pictures on the way, so the delay can't build up:
+    // a slow TV or slow Wi-Fi just gets fewer pictures per second.
+
+    function startFrames(tv) {
+      if (pc) { pc.close(); pc = null; }
+      try {
+        frames = createFrameSender(tv);
+        statusEl.textContent = "Your screen is on the TV! (compatibility mode)";
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "This browser can't send pictures to this TV: " + err.message;
+      }
+    }
+
+    function createFrameSender(tv) {
+      const videoTrack = stream.getVideoTracks()[0];
+      const { width = 1280, height = 720 } = videoTrack.getSettings();
+
+      // Picture size: at most 960 wide. Chrome needs ~25 ms to make a 960x540 JPEG
+      // but ~50 ms at 1280x720, so 960 wide is what allows smooth motion (~30/s).
+      // The TV stretches it to its screen.
+      const W = 2 * Math.round(Math.min(960, tv.width || 960, width) / 2);
+      const H = 2 * Math.round(W * height / width / 2);
+
+      // The JPEG work happens in a background worker, so it keeps running
+      // smoothly while this tab is hidden behind the tab you're sharing.
+      const worker = new Worker(URL.createObjectURL(new Blob([FRAME_WORKER], { type: "text/javascript" })));
+      try {
+        if (window.MediaStreamTrackProcessor) {
+          const processor = new MediaStreamTrackProcessor({ track: videoTrack });
+          worker.postMessage({ readable: processor.readable, width: W, height: H }, [processor.readable]);
+        } else {
+          const copy = videoTrack.clone();
+          worker.postMessage({ track: copy, width: W, height: H }, [copy]);
+        }
+      } catch (err) {
+        worker.terminate();
+        throw err;
+      }
+      worker.onmessage = (e) => {
+        if (e.data.stat) { reportSenderStats(e.data.stat, W, H); return; }
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+      };
+
+      let sound = null;
+      try { sound = startSoundSender(); } catch (err) { console.error("no sound in compatibility mode:", err); }
+      return {
+        ack: () => worker.postMessage({ ack: true }),
+        stop: () => { worker.postMessage({ stop: true }); worker.terminate(); if (sound) sound.stop(); },
+      };
+    }
+
+    // Every 10 s, save the laptop side's measurements in the server's log (probes.log).
+    function reportSenderStats(s, W, H) {
+      if (!s.sent) return;
+      const line = `laptop, last 10 s: ${(s.sent / 10).toFixed(1)} pictures/s, ${Math.round(s.bytes / s.sent / 1024)} KB each (${W}x${H}), ` +
+                   `JPEG making ${Math.round(s.encodeMs / s.sent)} ms each, tab ${document.hidden ? "hidden" : "visible"}`;
+      fetch("/probe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page: "sender-compat", log: [line] }) }).catch(() => {});
+    }
+
+    // Runs in the worker: take the newest screen frame, turn it into a JPEG,
+    // send it if fewer than 3 are on the way and at most 30 per second.
+    // Making a JPEG takes ~25 ms, so 2 are made at the same time (each on its
+    // own canvas); the TV skips any picture older than one it already showed.
+    const FRAME_WORKER = `
+      const SLOTS = 2, MAX_ON_THE_WAY = 3;
+      let W, H, canvases = [], latest = null, inflight = 0, making = 0, stopped = false;
+      let id = 0, lastSent = 0, timer = 0;
+      let stat = { sent: 0, bytes: 0, encodeMs: 0 };
+      setInterval(() => { postMessage({ stat }); stat = { sent: 0, bytes: 0, encodeMs: 0 }; }, 10000);
+      const quality = 0.7, minGap = 1000 / 30;
+      onmessage = (e) => {
+        const m = e.data;
+        if (m.readable || m.track) {
+          W = m.width; H = m.height;
+          for (let i = 0; i < SLOTS; i++) canvases.push(new OffscreenCanvas(W, H));
+          const readable = m.readable || new MediaStreamTrackProcessor({ track: m.track }).readable;
+          read(readable.getReader());
+        }
+        if (m.ack) { inflight = Math.max(0, inflight - 1); trySend(); }
+        if (m.stop) { stopped = true; if (latest) { latest.close(); latest = null; } }
+      };
+      async function read(reader) {
+        while (!stopped) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (latest) latest.close();
+          latest = value;
+          trySend();
+        }
+        if (latest) { latest.close(); latest = null; }
+        reader.cancel().catch(() => {});
+      }
+      let lastStarted = 0;
+      async function trySend() {
+        if (stopped || !latest || !canvases.length) return;
+        const now = performance.now();
+        if (inflight > 0 && now - lastSent > 1000) inflight = 0;  // answers got lost: don't stall forever
+        if (inflight + making >= MAX_ON_THE_WAY) return;
+        if (now - lastStarted < minGap) { clearTimeout(timer); timer = setTimeout(trySend, minGap - (now - lastStarted)); return; }
+        const canvas = canvases.pop();
+        const frame = latest; latest = null;
+        const myId = ++id;
+        making++; lastStarted = now;
+        try {
+          canvas.getContext("2d").drawImage(frame, 0, 0, W, H);
+          frame.close();
+          trySend();  // start the next picture while this one is being made
+          const jpeg = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality })).arrayBuffer());
+          if (!stopped) {
+            const msg = new Uint8Array(5 + jpeg.length);
+            msg[0] = 1;
+            new DataView(msg.buffer).setUint32(1, myId);
+            msg.set(jpeg, 5);
+            inflight++; lastSent = performance.now();
+            stat.sent++; stat.bytes += msg.length; stat.encodeMs += lastSent - now;
+            postMessage(msg.buffer, [msg.buffer]);
+          }
+        } catch (err) {
+          // Skip this picture; the next screen frame will try again.
+        } finally {
+          try { frame.close(); } catch (_) {}
+          canvases.push(canvas);
+          making--;
+        }
+        trySend();
+      }`;
+
+    // Sound: an AudioWorklet collects the shared tab's sound as 16-bit stereo
+    // samples in 20 ms pieces, and we send each piece to the TV.
+    function startSoundSender() {
+      const track = stream.getAudioTracks()[0];
+      if (!track) return null;
+      const ctx = new AudioContext({ sampleRate: 48000 });
+      ctx.resume().catch(() => {});
+      ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([SOUND_WORKLET], { type: "text/javascript" }))).then(() => {
+        const source = ctx.createMediaStreamSource(new MediaStream([track]));
+        const collector = new AudioWorkletNode(ctx, "beam-sound", { outputChannelCount: [2] });
+        const silent = ctx.createGain();
+        silent.gain.value = 0;  // keeps the collector running without playing anything on the laptop
+        source.connect(collector).connect(silent).connect(ctx.destination);
+        collector.port.onmessage = (e) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const msg = new Uint8Array(1 + e.data.byteLength);
+          msg[0] = 2;
+          msg.set(new Uint8Array(e.data), 1);
+          ws.send(msg.buffer);
+        };
+      }).catch((err) => console.error("sound for compatibility mode failed:", err));
+      return { stop: () => ctx.close() };
+    }
+
+    const SOUND_WORKLET = `
+      class BeamSound extends AudioWorkletProcessor {
+        constructor() { super(); this.piece = new Int16Array(960 * 2); this.n = 0; }
+        process(inputs) {
+          const channels = inputs[0];
+          if (channels && channels.length) {
+            const left = channels[0], right = channels[1] || channels[0];
+            for (let i = 0; i < left.length; i++) {
+              this.piece[2 * this.n] = Math.max(-1, Math.min(1, left[i])) * 32767;
+              this.piece[2 * this.n + 1] = Math.max(-1, Math.min(1, right[i])) * 32767;
+              if (++this.n === 960) {  // 960 samples = 20 ms at 48 kHz
+                this.port.postMessage(this.piece.buffer, [this.piece.buffer]);
+                this.piece = new Int16Array(960 * 2);
+                this.n = 0;
+              }
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor("beam-sound", BeamSound);`;
+
+    // ---------------- Movie mode, for TVs with a weak browser but a video chip ----------------
+    // The TV asked {"type":"frames", "mode":"movie"}. Chrome's own H.264 and AAC
+    // encoders (in a background worker) make proper video; the server packs it
+    // into a live stream that the TV's video player plays with its hardware chip.
+    // Binary messages: [3 video | 4 sound][1 if keyframe][time in µs, 8 bytes][data]
+
+    function startMovie(tv) {
+      if (pc) { pc.close(); pc = null; }
+      try {
+        const videoTrack = stream.getVideoTracks()[0], audioTrack = stream.getAudioTracks()[0];
+        const worker = new Worker(URL.createObjectURL(new Blob([MOVIE_WORKER], { type: "text/javascript" })));
+        const video = new MediaStreamTrackProcessor({ track: videoTrack }).readable;
+        const sound = audioTrack ? new MediaStreamTrackProcessor({ track: audioTrack }).readable : null;
+        worker.postMessage({ start: true, video, sound }, sound ? [video, sound] : [video]);
+        worker.onmessage = (e) => {
+          if (e.data.stat) { reportMovieStats(e.data.stat, e.data.encoder, e.data.size); return; }
+          if (e.data.error) { console.error(e.data.error); statusEl.textContent = "Video encoder problem: " + e.data.error; return; }
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+        };
+        frames = { ack() {}, catchup: (ms) => worker.postMessage({ catchup: ms }), stop: () => { worker.postMessage({ stop: true }); setTimeout(() => worker.terminate(), 300); } };
+        ws.send(JSON.stringify({ type: "stream" }));  // tell the TV to open the live stream
+        statusEl.textContent = "Your screen is on the TV! (movie mode)";
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "This browser can't make video for this TV: " + err.message;
+      }
+    }
+
+    function reportMovieStats(s, encoder, size) {
+      const line = `laptop movie mode, last 10 s: ${(s.frames / 10).toFixed(1)} frames/s (${size}), video ${Math.round(s.videoBytes * 8 / 10 / 1000)} kbit/s, ` +
+                   `${s.keyframes} keyframes, sound ${Math.round(s.soundBytes * 8 / 10 / 1000)} kbit/s, encoder ${encoder}, tab ${document.hidden ? "hidden" : "visible"}`;
+      fetch("/probe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page: "sender-movie", log: [line] }) }).catch(() => {});
+    }
+
+    const MOVIE_WORKER = `
+      let stopped = false, videoEncoder = null, soundEncoder = null, encoderName = "?", videoSize = "?";
+      const newStat = () => ({ frames: 0, videoBytes: 0, keyframes: 0, soundBytes: 0 });
+      let stat = newStat();
+      setInterval(() => { postMessage({ stat, encoder: encoderName, size: videoSize }); stat = newStat(); }, 10000);
+
+      // Catching up with live. The TV's player keeps about 3 s of video in reserve
+      // and ignores "jump ahead" and "play faster". So when the TV asks, we leave
+      // out a stretch of video and sound and close the gap in the timestamps. The
+      // player plays its reserve while nothing new arrives, then continues close to live.
+      const skips = [];  // { from, to } in µs; every piece after a skip moves back by its length
+      function streamTime(t) {  // -1 means "inside a skipped stretch: leave it out"
+        let shift = 0;
+        for (const s of skips) {
+          if (t >= s.to) shift += s.to - s.from;
+          else if (t >= s.from) return -1;
+        }
+        return t - shift;
+      }
+
+      function send(kind, key, timestampUs, chunk) {
+        const msg = new Uint8Array(10 + chunk.byteLength);
+        msg[0] = kind; msg[1] = key ? 1 : 0;
+        new DataView(msg.buffer).setBigUint64(2, BigInt(Math.max(0, Math.round(timestampUs))));
+        chunk.copyTo(msg.subarray(10));
+        const size = msg.length;  // read before handing it over: afterwards it's empty
+        postMessage(msg.buffer, [msg.buffer]);
+        return size;
+      }
+
+      onmessage = (e) => {
+        if (e.data.stop) {
+          stopped = true;
+          try { if (videoEncoder) videoEncoder.close(); } catch (_) {}
+          try { if (soundEncoder) soundEncoder.close(); } catch (_) {}
+          return;
+        }
+        if (e.data.catchup) {
+          const from = performance.now() * 1000;
+          skips.push({ from, to: from + Math.min(3000, e.data.catchup) * 1000, keyAsked: false, keySeen: false });
+          return;
+        }
+        if (e.data.start) {
+          startVideo(e.data.video).catch(err => postMessage({ error: "video: " + err }));
+          if (e.data.sound) startSound(e.data.sound).catch(err => postMessage({ error: "sound: " + err }));
+        }
+      };
+
+      // Pick the best H.264 kind this laptop can make. High profile packs the most
+      // detail into each bit, and TV chips that play HD broadcasts all decode it.
+      // Level 4.0 (the "28") covers up to 1920x1080 at 30 frames per second.
+      async function pickVideoConfig(W, H) {
+        const bitrate = Math.round(Math.min(10e6, Math.max(3e6, W * H * 30 * 0.15)));  // ~8 Mbit/s at Full HD
+        for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+          for (const codec of ["avc1.640028", "avc1.4D4028", "avc1.42E028"]) {
+            const config = { codec, width: W, height: H, bitrate, framerate: 30, latencyMode: "realtime",
+                             hardwareAcceleration, avc: { format: "annexb" } };
+            try {
+              if ((await VideoEncoder.isConfigSupported(config)).supported) {
+                encoderName = { "avc1.640028": "High", "avc1.4D4028": "Main", "avc1.42E028": "Baseline" }[codec] +
+                              (hardwareAcceleration === "prefer-hardware" ? " (graphics chip)" : " (processor)") + " " + Math.round(bitrate / 1e5) / 10 + " Mbit/s";
+                return config;
+              }
+            } catch (_) {}
+          }
+        }
+        throw new Error("this laptop can't make H.264 video");
+      }
+
+      // The video's size: up to Full HD, the same shape as what is shared, even numbers.
+      function fitSize(w, h) {
+        const scale = Math.min(1, 1920 / w, 1080 / h);
+        return [2 * Math.round(w * scale / 2), 2 * Math.round(h * scale / 2)];
+      }
+
+      async function startVideo(readable) {
+        videoEncoder = new VideoEncoder({
+          output: (chunk) => {
+            stat.frames++;
+            if (chunk.type === "key") stat.keyframes++;
+            const t = streamTime(chunk.timestamp);
+            if (t < 0) return;  // inside a skipped stretch
+            const skip = skips.find(s => !s.keySeen && chunk.timestamp >= s.to);
+            if (skip) {         // after a skip the TV needs a keyframe first
+              if (chunk.type !== "key") return;
+              skip.keySeen = true;
+            }
+            stat.videoBytes += send(3, chunk.type === "key", t, chunk);
+          },
+          error: (err) => postMessage({ error: "video encoder: " + err }),
+        });
+        let srcW = 0, srcH = 0, resizing = false;  // the size of what is shared; it changes e.g. when a video goes fullscreen
+        let last = null, lastEncoded = 0;          // the newest picture, kept to send again while the screen stands still
+        const step = 1e6 / 30;                     // microseconds between frames at 30 per second
+        let due = -Infinity, lastKey = -Infinity;
+
+        function encode(frame, forceKey) {         // the frame stays ours; the encoder gets a copy with a new time
+          const now = performance.now();
+          const timestamp = Math.round(now * 1000);  // the same clock as the sound
+          if (streamTime(timestamp) < 0) return;     // skipping to catch up: don't even encode it
+          const afterSkip = skips.find(s => !s.keyAsked && timestamp >= s.to);
+          if (afterSkip) afterSkip.keyAsked = true;
+          // No copying of the picture itself. If the screen is bigger than the
+          // video size, the encoder resizes it on the graphics chip.
+          const out = new VideoFrame(frame, { timestamp });
+          const key = now - lastKey >= 2000 || !!afterSkip || forceKey;  // every 2 s (so the TV can start or recover), after a skip or a resize
+          if (key) lastKey = now;
+          videoEncoder.encode(out, { keyFrame: key });
+          out.close();
+          lastEncoded = now;
+        }
+        function keep(frame) { if (last) last.close(); last = frame; }
+
+        // Chrome only captures a new picture when something on the screen changes.
+        // While it stands still (a paused or loading video, a still page), we send
+        // the last picture again 10 times a second; otherwise the TV's player runs
+        // dry and stops for seconds to refill.
+        const keepAlive = setInterval(() => {
+          if (stopped) { clearInterval(keepAlive); if (last) last.close(); last = null; return; }
+          if (last && !resizing && videoEncoder.state === "configured" && videoEncoder.encodeQueueSize <= 2 &&
+              performance.now() - lastEncoded > 95) encode(last, false);
+        }, 20);
+
+        const reader = readable.getReader();
+        while (!stopped) {
+          const { value: frame, done } = await reader.read();
+          if (done) break;
+          // At most 30 frames per second, judged by when each frame was captured and
+          // with a little slack for uneven timing. Never let frames pile up in the encoder.
+          // A frame we skip is still kept as the newest picture for the keep-alive.
+          const t = frame.timestamp;
+          if (t < due - step / 4 || videoEncoder.encodeQueueSize > 2) { keep(frame); continue; }
+          due = Math.max(due, t - step) + step;
+
+          // First frame, or the shared picture changed size (like YouTube going
+          // fullscreen): set the encoder up for the new shape, so nothing gets squashed.
+          // The TV gets a keyframe with the new size and adjusts by itself.
+          let resized = false;
+          if (frame.displayWidth !== srcW || frame.displayHeight !== srcH) {
+            srcW = frame.displayWidth; srcH = frame.displayHeight;
+            const [W, H] = fitSize(srcW, srcH);
+            resizing = true;
+            const config = await pickVideoConfig(W, H);
+            resizing = false;
+            if (stopped) { frame.close(); break; }
+            videoEncoder.configure(config);
+            videoSize = W + "x" + H;
+            resized = true;
+          }
+          if (videoEncoder.state !== "configured") { frame.close(); continue; }
+          encode(frame, resized);
+          keep(frame);
+        }
+        reader.cancel().catch(() => {});
+      }
+
+      async function startSound(readable) {
+        const reader = readable.getReader();
+        let startUs = 0, samples = 0, rate = 48000, channels = 2;
+        const samplesDue = () => (performance.now() * 1000 - startUs) * rate / 1e6;  // how many samples real time says we should have sent
+
+        // Chrome may deliver no sound at all while the shared tab is silent. Then
+        // the TV's player would run out of sound and stop, and our sample-counting
+        // clock would fall behind the picture (lips out of sync). So when more than
+        // 100 ms of sound is missing, we send real silence to fill the gap.
+        const filler = setInterval(() => {
+          if (stopped) { clearInterval(filler); return; }
+          if (!soundEncoder || soundEncoder.state !== "configured") return;
+          const missing = samplesDue() - samples;
+          if (missing > rate * 0.1) {
+            const n = Math.floor(missing - rate * 0.02);  // fill up to ~20 ms ago
+            const silence = new AudioData({ format: "f32-planar", sampleRate: rate, numberOfFrames: n, numberOfChannels: channels,
+                                            timestamp: startUs + samples * 1e6 / rate, data: new Float32Array(n * channels) });
+            samples += n;
+            soundEncoder.encode(silence);
+            silence.close();
+          }
+        }, 20);
+
+        while (!stopped) {
+          const { value: data, done } = await reader.read();
+          if (done) break;
+          if (!soundEncoder) {
+            soundEncoder = new AudioEncoder({
+              output: (chunk) => {
+                const t = streamTime(chunk.timestamp);
+                if (t >= 0) stat.soundBytes += send(4, false, t, chunk);  // left out while skipping to catch up
+              },
+              error: (err) => postMessage({ error: "sound encoder: " + err }),
+            });
+            soundEncoder.configure({ codec: "mp4a.40.2", sampleRate: data.sampleRate, numberOfChannels: data.numberOfChannels, bitrate: 128000, aac: { format: "aac" } });
+            if (data.sampleRate !== 48000) postMessage({ error: "sound is " + data.sampleRate + " Hz; the TV stream expects 48000" });
+            startUs = performance.now() * 1000;
+            rate = data.sampleRate; channels = data.numberOfChannels;
+          }
+          // Sound arriving late after a gap we already filled: drop it, so the
+          // sound doesn't run ahead of the picture.
+          if (samples - samplesDue() > rate * 0.2) { data.close(); continue; }
+          // Put the sound on the same clock as the video (sample-exact from the first piece).
+          const copy = retime(data, startUs + samples * 1e6 / data.sampleRate);
+          samples += data.numberOfFrames;
+          data.close();
+          if (soundEncoder.state === "configured") soundEncoder.encode(copy);
+          copy.close();
+        }
+        reader.cancel().catch(() => {});
+      }
+
+      function retime(data, timestamp) {
+        const planes = data.format.endsWith("-planar") ? data.numberOfChannels : 1;
+        const size = data.allocationSize({ planeIndex: 0 });
+        const buf = new ArrayBuffer(size * planes);
+        for (let p = 0; p < planes; p++) data.copyTo(new Uint8Array(buf, p * size, size), { planeIndex: p });
+        return new AudioData({ format: data.format, sampleRate: data.sampleRate, numberOfFrames: data.numberOfFrames,
+                               numberOfChannels: data.numberOfChannels, timestamp, data: buf });
+      }`;
   </script>
 </body>
 </html>

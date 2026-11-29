@@ -14,8 +14,55 @@ import (
 
 // A room is where one TV and one laptop meet. Its name is the 4-digit code.
 type room struct {
-	tv     *websocket.Conn
-	laptop *websocket.Conn
+	tv     *peer
+	laptop *peer
+	stream *liveStream // movie mode: the laptop's video for the TV's own player
+}
+
+// A peer is one connected device. Messages to it wait in its own queue and a
+// separate goroutine writes them out, so a slow TV never holds up anyone else.
+type peer struct {
+	conn *websocket.Conn
+	out  chan outMsg
+}
+
+type outMsg struct {
+	kind int // websocket.TextMessage or websocket.BinaryMessage
+	data []byte
+}
+
+func newPeer(conn *websocket.Conn) *peer {
+	p := &peer{conn: conn, out: make(chan outMsg, 256)}
+	go p.writeLoop()
+	return p
+}
+
+// writeLoop sends queued messages one by one. It gives up on a message after
+// 5 seconds, so a frozen device gets disconnected instead of piling up data.
+func (p *peer) writeLoop() {
+	for m := range p.out {
+		p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := p.conn.WriteMessage(m.kind, m.data); err != nil {
+			p.conn.Close()
+			for range p.out { // throw away the rest until the queue is closed
+			}
+			return
+		}
+	}
+}
+
+// send queues a message without waiting. If the queue is full, the device is
+// far behind: we skip video pictures (newer ones are coming anyway), and for
+// anything else we hang up, because losing setup messages would break things.
+// Call it only while holding mu, and only on a peer that's still in its seat.
+func (p *peer) send(kind int, data []byte) {
+	select {
+	case p.out <- outMsg{kind, data}:
+	default:
+		if kind != websocket.BinaryMessage {
+			p.conn.Close()
+		}
+	}
 }
 
 var (
@@ -33,7 +80,9 @@ func main() {
 	http.HandleFunc("GET /code", handleCode)
 	http.HandleFunc("GET /join/{code}", handleJoin)
 	http.HandleFunc("GET /ws/{code}", handleWS)
+	http.HandleFunc("GET /live/{name}", handleLive)
 	http.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
+	registerProbe()
 
 	startTURN()
 
@@ -48,7 +97,7 @@ func handleCode(w http.ResponseWriter, r *http.Request) {
 	for rooms[code] != nil {
 		code = fmt.Sprintf("%04d", rand.IntN(10000))
 	}
-	rooms[code] = &room{}
+	rooms[code] = &room{stream: newLiveStream()}
 	mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]string{"code": code})
@@ -94,18 +143,20 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade already told the browser what went wrong
 	}
 	defer conn.Close()
+	conn.SetReadLimit(8 << 20) // a single picture is well below 8 MB
+	me := newPeer(conn)
 
 	// Sit down in our seat. If someone else was sitting there, hang up on them.
 	mu.Lock()
-	var old *websocket.Conn
+	var old *peer
 	if role == "tv" {
-		old, rm.tv = rm.tv, conn
+		old, rm.tv = rm.tv, me
 	} else {
-		old, rm.laptop = rm.laptop, conn
+		old, rm.laptop = rm.laptop, me
 	}
 	mu.Unlock()
 	if old != nil {
-		old.Close()
+		old.conn.Close()
 	}
 	log.Printf("room %s: %s connected", code, role)
 
@@ -116,13 +167,19 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			break // they hung up
 		}
 
+		// Movie mode: video and sound from the laptop go into the live stream
+		// (the TV's video player fetches it over HTTP), not over the TV's WebSocket.
+		if role == "laptop" && msgType == websocket.BinaryMessage && rm.stream.receive(msg) {
+			continue
+		}
+
 		mu.Lock()
 		other := rm.laptop
 		if role == "laptop" {
 			other = rm.tv
 		}
 		if other != nil {
-			send(other, msgType, msg)
+			other.send(msgType, msg)
 		}
 		mu.Unlock()
 	}
@@ -130,33 +187,26 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	// Leave our seat, but only if it's still ours (someone may have
 	// reconnected and taken it in the meantime). Tell the other side we left.
 	mu.Lock()
-	if role == "tv" && rm.tv == conn {
+	if role == "tv" && rm.tv == me {
 		rm.tv = nil
 		if rooms[code] == rm {
 			delete(rooms, code) // the TV is gone, so its code stops working
 		}
 		if rm.laptop != nil {
-			send(rm.laptop, websocket.TextMessage, bye)
+			rm.laptop.send(websocket.TextMessage, bye)
 		}
 	}
-	if role == "laptop" && rm.laptop == conn {
+	if role == "laptop" && rm.laptop == me {
 		rm.laptop = nil
+		rm.stream.reset()
 		if rm.tv != nil {
-			send(rm.tv, websocket.TextMessage, bye)
+			rm.tv.send(websocket.TextMessage, bye)
 		}
 	}
 	mu.Unlock()
+	// Nobody can reach us through the room any more, so it's safe to close our queue.
+	close(me.out)
 	log.Printf("room %s: %s left", code, role)
-}
-
-// send writes one message to a phone line. It gives up after 5 seconds, so a
-// frozen device can't block everyone else. Call it only while holding mu, so
-// two messages are never written to the same line at the same moment.
-func send(conn *websocket.Conn, msgType int, msg []byte) {
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := conn.WriteMessage(msgType, msg); err != nil {
-		conn.Close()
-	}
 }
 
 // noCache tells browsers (and the TV app) to always check for the newest

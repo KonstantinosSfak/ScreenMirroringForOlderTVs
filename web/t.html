@@ -1,0 +1,551 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Beam – TV (older TVs)</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: sans-serif; overflow: hidden; }
+    #waiting { position: absolute; top: 0; left: 0; right: 0; bottom: 0; text-align: center; padding-top: 18%; }
+    #code { font-size: 110px; font-weight: bold; letter-spacing: 18px; color: #3cc5b9; margin: 24px 0; }
+    #status { font-size: 24px; opacity: 0.75; }
+    #screen, #frames { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; display: none; }
+    /* The remote's on-screen pointer hides after 3 s without movement (see the script). */
+    /* Two ways at once: a see-through pointer picture (many TV browsers draw the
+       pointer themselves and ignore "none"), and "none" as the fallback. */
+    html.no-pointer, html.no-pointer * { cursor: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAEklEQVR4nGNgGAWjYBSMAggAAAQQAAFVN1rQAAAAAElFTkSuQmCC) 0 0, none !important; }
+  </style>
+</head>
+<body>
+  <div id="waiting">
+    <div style="font-size: 28px">On your laptop, open Beam and type this code:</div>
+    <div id="code">····</div>
+    <div id="status">Connecting…</div>
+  </div>
+  <video id="screen" autoplay></video>
+  <canvas id="frames"></canvas>
+
+  <script>
+    // Beam TV page for OLDER TV browsers (Chrome 47-era engines, e.g. 2016-17
+    // JVC/Vestel smart TVs). It speaks the same protocol as tv.html, but is
+    // written in old JavaScript and uses the old WebRTC API: prefixed
+    // constructor, callbacks instead of promises, "addstream" instead of
+    // "track". The short file name is easy to type with a TV remote.
+    //
+    // Some TVs list WebRTC but have it switched off. Then this page uses
+    // "compatibility mode": it asks the laptop to send the screen as JPEG
+    // pictures and the sound as raw samples over the WebSocket instead.
+    // Add ?frames to the address to force compatibility mode for testing.
+    //
+    // Add ?movie for "movie mode": the laptop sends real H.264 video that the
+    // TV's own video player plays with its hardware chip (smooth and sharp,
+    // but with more delay), instead of separate pictures.
+    // It also sends a step-by-step log to the server (probes.log) so problems
+    // can be seen on the laptop.
+
+    var RTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    var SessionDescription = window.RTCSessionDescription || window.webkitRTCSessionDescription;
+    var waitingEl = document.getElementById("waiting");
+    var codeEl = document.getElementById("code");
+    var statusEl = document.getElementById("status");
+    var screenEl = document.getElementById("screen");
+    var framesEl = document.getElementById("frames");
+    var movieWanted = location.search.indexOf("movie") !== -1;
+    var currentCode = null;
+    var ws = null, pc = null;
+
+    // ---- remote log, readable on the laptop ----
+    var logLines = [];
+    function log(msg) { logLines.push(new Date().toISOString().substr(11, 12) + " " + msg); }
+    function sendLog() {
+      if (!logLines.length) return;
+      var lines = logLines; logLines = [];
+      var x = new XMLHttpRequest();
+      x.open("POST", "/probe", true);
+      x.setRequestHeader("Content-Type", "application/json");
+      x.send(JSON.stringify({ page: "tv-legacy", ua: navigator.userAgent, log: lines }));
+    }
+    setInterval(sendLog, 2000);
+    window.onerror = function (message, source, line) { log("JS error: " + message + " (line " + line + ")"); };
+
+    // The relay on the Beam server, for when the laptop and the TV can't reach each other directly.
+    var iceServers = [
+      { urls: "turn:" + location.hostname + ":3478?transport=udp", username: "beam", credential: "beam" },
+      { urls: "turn:" + location.hostname + ":3478?transport=tcp", username: "beam", credential: "beam" }
+    ];
+
+    // Does WebRTC really work here? Some TVs list it but have it switched off.
+    var webrtcWorks = false;
+    if (RTC && location.search.indexOf("frames") === -1) {
+      try { var testPeer = new RTC({ iceServers: [] }); testPeer.close(); webrtcWorks = true; }
+      catch (e) { log("WebRTC is listed but doesn't work: " + e.message); }
+    }
+
+    start();
+
+    function start() {
+      log("page loaded, WebRTC: " + (RTC ? (window.RTCPeerConnection ? "standard" : "prefixed") : "missing") +
+          ", mode: " + (webrtcWorks ? "WebRTC" : "compatibility (pictures)"));
+
+      // 1. Ask the server for a code.
+      var x = new XMLHttpRequest();
+      x.open("GET", "/code", true);
+      x.onreadystatechange = function () {
+        if (x.readyState !== 4) return;
+        if (x.status !== 200) { statusEl.innerHTML = "Can't reach the Beam server. Refresh the page."; log("GET /code failed: " + x.status); return; }
+        connect(JSON.parse(x.responseText).code);
+      };
+      x.send();
+    }
+
+    // 2. Open the phone line and sit in the TV seat.
+    function connect(code) {
+      currentCode = code;
+      var mine = ws = new WebSocket("ws://" + location.host + "/ws/" + code + "?role=tv");
+      ws.binaryType = "arraybuffer";
+      ws.onopen = function () {
+        codeEl.innerHTML = code;
+        statusEl.innerHTML = "Waiting for a laptop…";
+        log("code " + code + " shown, waiting");
+      };
+      ws.onclose = function () {
+        if (ws !== mine) return;
+        codeEl.innerHTML = "····";
+        log("server connection closed");
+        showScreen(false); // stops pictures and sound, shows "Lost connection…"
+      };
+      // 3. React to messages from the laptop.
+      ws.onmessage = function (e) {
+        if (typeof e.data !== "string") { onBinary(e.data); return; }
+        var msg = JSON.parse(e.data);
+        if (msg.type === "offer") { if (webrtcWorks && !movieWanted) answerLaptop(msg.sdp); else startFrames(); }
+        if (msg.type === "stream") startMovie();
+        if (msg.type === "bye") { log("laptop said bye"); showScreen(false); }
+      };
+    }
+
+    // The laptop sent an "offer"; reply with an "answer".
+    function answerLaptop(offerSdp) {
+      log("offer received (" + countCandidates(offerSdp) + " addresses)");
+      closePeer();
+      var peer = new RTC({ iceServers: iceServers });
+      pc = peer;
+      var answered = false;
+      statusEl.innerHTML = "Connecting…";
+
+      peer.onaddstream = function (e) { log("video arrived (" + e.stream.getVideoTracks().length + " video, " + e.stream.getAudioTracks().length + " audio)"); attach(e.stream); };
+      if ("ontrack" in peer) peer.ontrack = function (e) { if (e.streams && e.streams[0]) attach(e.streams[0]); };
+      peer.oniceconnectionstatechange = function () {
+        log("connection: " + peer.iceConnectionState);
+        if (peer !== pc) return;
+        var s = peer.iceConnectionState;
+        if (s === "connected" || s === "completed") showScreen(true);
+        if (s === "failed") showScreen(false);
+      };
+
+      // Old browsers finish address gathering with an empty candidate.
+      function sendAnswer() {
+        if (answered || peer !== pc || !peer.localDescription) return;
+        answered = true;
+        var sdp = highQualityAudio(peer.localDescription.sdp);
+        log("answer sent (" + countCandidates(sdp) + " addresses)");
+        ws.send(JSON.stringify({ type: "answer", sdp: sdp }));
+      }
+      peer.onicecandidate = function (e) { if (!e.candidate) sendAnswer(); };
+
+      var offer = { type: "offer", sdp: cleanOffer(offerSdp) };
+      peer.setRemoteDescription(SessionDescription ? new SessionDescription(offer) : offer, function () {
+        peer.createAnswer(function (answer) {
+          peer.setLocalDescription(answer, function () {
+            setTimeout(sendAnswer, 3000); // in case "gathering done" never comes
+          }, fail("setLocalDescription"));
+        }, fail("createAnswer"));
+      }, fail("setRemoteDescription"));
+    }
+
+    function fail(step) {
+      return function (err) {
+        log(step + " failed: " + (err && (err.name || "") + " " + (err.message || err)));
+        statusEl.innerHTML = "Couldn't connect (" + step + "). Try again from the laptop.";
+      };
+    }
+
+    // Remove a line that old browsers reject.
+    function cleanOffer(sdp) {
+      return sdp.split("\r\n").filter(function (line) { return line.indexOf("a=extmap-allow-mixed") !== 0; }).join("\r\n");
+    }
+
+    // Ask for stereo, high-quality sound (same as tv.html).
+    function highQualityAudio(sdp) {
+      var opus = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/);
+      if (!opus) return sdp;
+      return sdp.replace(new RegExp("a=fmtp:" + opus[1] + " (.*)"), function (line, params) {
+        return "a=fmtp:" + opus[1] + " " + params + ";stereo=1;sprop-stereo=1;maxaveragebitrate=192000";
+      });
+    }
+
+    function countCandidates(sdp) { return (sdp.match(/a=candidate/g) || []).length; }
+
+    function attach(stream) {
+      if ("srcObject" in screenEl) screenEl.srcObject = stream;
+      else screenEl.src = URL.createObjectURL(stream);
+      screenEl.play && screenEl.play();
+    }
+
+    function closePeer() {
+      if (pc) { try { pc.close(); } catch (e) {} }
+      pc = null;
+    }
+
+    function showScreen(on) {
+      waitingEl.style.display = on ? "none" : "block";
+      screenEl.style.display = on && !framesOn ? "block" : "none";
+      framesEl.style.display = on && framesOn ? "block" : "none";
+      if (!on) {
+        closePeer();
+        stopFrames();
+        if ("srcObject" in screenEl) screenEl.srcObject = null; else screenEl.removeAttribute("src");
+        statusEl.innerHTML = ws && ws.readyState === 1 ? "Waiting for a laptop…" : "Lost connection to the server. Refresh the page.";
+      }
+    }
+
+    // ---------------- Compatibility mode: pictures + sound over the WebSocket ----------------
+    // Messages from the laptop are binary. First byte: 1 = picture, 2 = sound.
+    //   picture: [1][picture number, 4 bytes][JPEG]
+    //   sound:   [2][16-bit stereo samples at 48 kHz]
+    // We answer every picture with {"type":"ack"} once it's on screen; the laptop
+    // never has more than 2 pictures on the way, so the delay can't build up.
+
+    var framesOn = false, drawing = false, waitingPicture = null, picturesShown = 0, newestShown = 0;
+    var session = 0; // goes up on every stop, so late pictures from an old session are ignored
+    // Measurements for the log, reset every 10 seconds.
+    var stat = { pictures: 0, bytes: 0, decodeMs: 0, drawMs: 0, skipped: 0, soundGaps: 0, soundSkips: 0 };
+    var framesCtx = framesEl.getContext("2d");
+
+    function startFrames() {
+      stopFrames();
+      framesOn = true;
+      log("asking the laptop for pictures instead of WebRTC");
+      ws.send(JSON.stringify({ type: "frames", width: window.innerWidth, height: window.innerHeight, mode: movieWanted ? "movie" : "pictures" }));
+      statusEl.innerHTML = "Connecting…";
+    }
+
+    // Every 10 seconds, note what happened in the log the laptop can read.
+    setInterval(function () {
+      if (framesOn && stat.pictures) {
+        log("last 10 s: " + (stat.pictures / 10).toFixed(1) + " pictures/s, " +
+            Math.round(stat.bytes / stat.pictures / 1024) + " KB each (" + framesEl.width + "x" + framesEl.height + "), " +
+            "decode " + Math.round(stat.decodeMs / stat.pictures) + " ms, draw " + Math.round(stat.drawMs / stat.pictures) + " ms, " +
+            stat.skipped + " skipped | sound: " + stat.soundGaps + " gaps, " + stat.soundSkips + " skips, " +
+            soundWaitingMs() + " ms waiting");
+      }
+      stat = { pictures: 0, bytes: 0, decodeMs: 0, drawMs: 0, skipped: 0, soundGaps: 0, soundSkips: 0 };
+    }, 10000);
+
+    function stopFrames() {
+      session++;
+      stopMovie();
+      framesOn = false; drawing = false; waitingPicture = null; picturesShown = 0; newestShown = 0;
+      stopAudio();
+    }
+
+    function onBinary(buf) {
+      if (!framesOn) return;
+      var kind = new Uint8Array(buf, 0, 1)[0];
+      if (kind === 1) onPicture(buf);
+      if (kind === 2) onSound(buf);
+    }
+
+    function onPicture(buf) {
+      var id = new DataView(buf).getUint32(1);
+      // The laptop makes several pictures at once, so one may arrive late: skip it.
+      if (id < newestShown || (waitingPicture && id < waitingPicture.id)) { ack(id); stat.skipped++; return; }
+      if (drawing) {
+        // Still drawing the previous picture: keep only the newest waiting one.
+        if (waitingPicture) { ack(waitingPicture.id); stat.skipped++; }
+        waitingPicture = { id: id, buf: buf };
+        return;
+      }
+      drawPicture(id, buf);
+    }
+
+    function drawPicture(id, buf) {
+      drawing = true;
+      var mySession = session, startedAt = Date.now();
+      var url = URL.createObjectURL(new Blob([new Uint8Array(buf, 5)], { type: "image/jpeg" }));
+      var img = new Image();
+      var done = function () {
+        URL.revokeObjectURL(url);
+        if (mySession !== session) return; // from a session that has ended
+        ack(id);
+        drawing = false;
+        if (waitingPicture) { var next = waitingPicture; waitingPicture = null; drawPicture(next.id, next.buf); }
+      };
+      img.onload = function () {
+        if (framesOn && mySession === session) {
+          var decodedAt = Date.now();
+          // Draw at the picture's own size (no stretching here); the page stretches
+          // the canvas to the screen, which is cheap and stays sharp at 1280x720.
+          if (framesEl.width !== img.width || framesEl.height !== img.height) {
+            framesEl.width = img.width; framesEl.height = img.height;
+          }
+          framesCtx.drawImage(img, 0, 0);
+          if (id > newestShown) newestShown = id;
+          stat.pictures++; stat.bytes += buf.byteLength;
+          stat.decodeMs += decodedAt - startedAt; stat.drawMs += Date.now() - decodedAt;
+          if (++picturesShown === 1) { log("first picture shown"); showScreen(true); }
+        }
+        done();
+      };
+      img.onerror = function () { log("a picture could not be decoded"); done(); };
+      img.src = url;
+    }
+
+    function ack(id) {
+      if (ws && ws.readyState === 1) ws.send('{"type":"ack","id":' + id + "}");
+    }
+
+    // Sound: every ~60 ms of samples becomes one small sound buffer that we hand
+    // to the TV's sound engine with an exact start time, about 0.15 s ahead.
+    // The sound engine plays it on its own, so a busy moment on the page (old TVs
+    // need ~65 ms to decode each picture) can no longer cause gaps or repeats.
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    var audioCtx = null, nextPlayTime = 0, soundPieces = [], soundPieceSamples = 0;
+
+    function onSound(buf) {
+      if (!AudioCtx) return;
+      if (!audioCtx) startAudio();
+      if (!audioCtx) return;
+      var pcm = new Int16Array(buf.slice(1));
+      var n = pcm.length / 2;
+      var left = new Float32Array(n), right = new Float32Array(n);
+      for (var i = 0; i < n; i++) { left[i] = pcm[2 * i] / 32768; right[i] = pcm[2 * i + 1] / 32768; }
+      if (audioCtx.sampleRate !== 48000) { left = resample(left, audioCtx.sampleRate); right = resample(right, audioCtx.sampleRate); }
+      soundPieces.push([left, right]);
+      soundPieceSamples += left.length;
+      if (soundPieceSamples >= 0.06 * audioCtx.sampleRate) scheduleSound();
+    }
+
+    function scheduleSound() {
+      var buffer = audioCtx.createBuffer(2, soundPieceSamples, audioCtx.sampleRate);
+      var L = buffer.getChannelData(0), R = buffer.getChannelData(1), at = 0;
+      for (var i = 0; i < soundPieces.length; i++) {
+        L.set(soundPieces[i][0], at); R.set(soundPieces[i][1], at); at += soundPieces[i][0].length;
+      }
+      soundPieces = []; soundPieceSamples = 0;
+
+      var ahead = nextPlayTime - audioCtx.currentTime;
+      if (ahead < 0.03) {
+        // Ran dry (or just starting): continue 0.15 s from now.
+        if (nextPlayTime > 0) stat.soundGaps++;
+        nextPlayTime = audioCtx.currentTime + 0.15;
+      } else if (ahead > 0.35) {
+        // Sound is piling up (the laptop's clock runs a bit fast): skip this piece to catch up.
+        stat.soundSkips++;
+        return;
+      }
+      var source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(audioCtx.destination);
+      source.start(nextPlayTime);
+      nextPlayTime += buffer.duration;
+    }
+
+    function soundWaitingMs() {
+      return audioCtx ? Math.max(0, Math.round(1000 * (nextPlayTime - audioCtx.currentTime))) : 0;
+    }
+
+    function startAudio() {
+      try {
+        audioCtx = new AudioCtx();
+        nextPlayTime = 0;
+        log("sound started at " + audioCtx.sampleRate + " Hz");
+      } catch (e) { log("sound could not start: " + e.message); AudioCtx = null; audioCtx = null; }
+    }
+
+    function stopAudio() {
+      if (audioCtx && audioCtx.close) audioCtx.close();
+      audioCtx = null; nextPlayTime = 0; soundPieces = []; soundPieceSamples = 0;
+    }
+
+    // Simple linear resampling from 48 kHz to the TV's sound rate.
+    function resample(input, toRate) {
+      var ratio = 48000 / toRate, out = new Float32Array(Math.floor(input.length / ratio));
+      for (var i = 0; i < out.length; i++) {
+        var x = i * ratio, j = Math.floor(x), f = x - j;
+        out[i] = input[j] * (1 - f) + (input[j + 1] !== undefined ? input[j + 1] : input[j]) * f;
+      }
+      return out;
+    }
+
+    // ---------------- Movie mode: the TV's own video player ----------------
+    var movieOn = false;
+
+    function startMovie() {
+      framesOn = false;
+      movieOn = true;
+      playingSince = 0; lastCatchup = 0; smoothSince = 0; progress = { time: -1, at: Date.now() };
+      log("opening the live video stream");
+      screenEl.src = "/live/" + currentCode + ".ts";
+      var playing = screenEl.play();
+      if (playing && playing.catch) playing.catch(function (e) { log("play() refused: " + e.message); });
+    }
+
+    function stopMovie() {
+      if (!movieOn) return;
+      movieOn = false;
+      screenEl.removeAttribute("src");
+      screenEl.load();
+    }
+
+    screenEl.addEventListener("playing", function () {
+      if (movieOn) {
+        log("video playing (" + screenEl.videoWidth + "x" + screenEl.videoHeight + ")");
+        if (!playingSince) playingSince = Date.now();
+        showScreen(true);
+      }
+    });
+    screenEl.addEventListener("resize", function () {  // e.g. the laptop's video went fullscreen
+      if (movieOn) log("video size now " + screenEl.videoWidth + "x" + screenEl.videoHeight);
+    });
+    screenEl.addEventListener("waiting", function () {
+      if (!movieOn) return;
+      log("video player waiting for data (" + Math.round(movieBehind() * 1000) + " ms buffered)");
+      if (playingSince) movieStalled();  // it had been playing, so this is a stall, not the start
+    });
+    screenEl.addEventListener("error", function () {
+      if (!movieOn) return;
+      log("video player error, code " + (screenEl.error ? screenEl.error.code : "?"));
+      setTimeout(function () { restartMovie("player error"); }, 1000);
+    });
+
+    // How many seconds of received video are waiting in the player (= the delay it adds).
+    function movieBehind() {
+      var b = screenEl.buffered;
+      return b.length ? b.end(b.length - 1) - screenEl.currentTime : 0;
+    }
+
+    // Staying close to live, on any TV. Every TV's player keeps its own reserve of
+    // video (this JVC: ~3 s) and ignores "jump ahead" and "play faster". So we ask
+    // the laptop to leave out a stretch of video; the player plays its reserve while
+    // nothing new arrives and ends up closer to live. But each player also has its
+    // own "too little left, stop and refill!" level (this JVC refills to ~6 s when it
+    // drops below ~0.8 s). We don't know that level for other TVs, so we LEARN it:
+    // aim for a target delay; after 30 s of smooth playing, try a bit closer; if the
+    // player ever stalls, back off and never go that low again. What we learn is
+    // remembered on this TV for next time.
+    var live = loadLive();  // { target: seconds behind to aim for, floor: lowest target known to be safe }
+    function loadLive() {
+      // "beamLive2": earlier learning was spoiled by the laptop pausing on still screens (fixed), so start fresh.
+      try { var s = JSON.parse(localStorage.getItem("beamLive2")); if (s && s.target > 0) return s; } catch (e) {}
+      return { target: 1.5, floor: 0.4 };
+    }
+    function saveLive() { try { localStorage.setItem("beamLive2", JSON.stringify(live)); } catch (e) {} }
+
+    var movieChecks = 0, lastMovieCheck = null, playingSince = 0, lastCatchup = 0, smoothSince = 0, lastStall = 0;
+    var progress = { time: -1, at: 0 }, lastRestart = 0, traceUntil = 0;
+
+    // Self-repair: if the TV's player breaks (an error) or stops moving for 10 s,
+    // open the video stream again instead of leaving a black screen.
+    function restartMovie(why) {
+      if (!movieOn || Date.now() - lastRestart < 15000) return;
+      lastRestart = Date.now();
+      log("restarting the video stream: " + why);
+      stopMovie();
+      startMovie();
+    }
+
+    function movieStalled() {  // the player stopped to refill: our target was too close for this TV
+      if (Date.now() - lastStall < 8000) return;  // the same stall reported twice
+      lastStall = Date.now();
+      var was = live.target;
+      live.floor = Math.min(3, Math.max(live.floor, was + 0.3));
+      live.target = live.floor;
+      saveLive();
+      smoothSince = 0; lastCatchup = Date.now();
+      log("player stalled at target " + was.toFixed(2) + " s; this TV needs more: new target " + live.target.toFixed(2) + " s");
+    }
+
+    setInterval(function () {
+      if (!movieOn) { lastMovieCheck = null; return; }
+      var b = screenEl.buffered;
+      if (!b.length) { if (++movieChecks % 5 === 0) log("movie: nothing buffered yet (readyState " + screenEl.readyState + ")"); return; }
+      var behind = movieBehind(), now = Date.now();
+      if (screenEl.currentTime !== progress.time) progress = { time: screenEl.currentTime, at: now };
+      else if (playingSince && now - progress.at > 10000) restartMovie("the player has not moved for 10 s");
+      if (now < traceUntil) log("  after skip: " + Math.round(behind * 1000) + " ms behind");  // how the reserve drains
+      var settled = !screenEl.paused && playingSince && now - playingSince > 3000 && now - lastCatchup > 8000;
+      if (settled && behind > live.target + 0.2) {
+        // Too far behind: skip ahead. At most 3 s at a time: a longer silence makes
+        // some TV players think the connection died. A bigger backlog takes two steps.
+        var ms = Math.min(3000, Math.round((behind - live.target) * 1000));
+        lastCatchup = now; smoothSince = 0; traceUntil = now + 6000;
+        log("asking the laptop to skip " + ms + " ms (" + Math.round(behind * 1000) + " ms behind, target " + live.target.toFixed(2) + " s)");
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "catchup", ms: ms }));
+      } else if (settled) {
+        // Close to the target and playing smoothly. After 30 s like that, try a bit closer.
+        if (!smoothSince) smoothSince = now;
+        if (now - smoothSince > 30000 && live.target - 0.25 >= live.floor) {
+          live.target = Math.round((live.target - 0.25) * 100) / 100;
+          saveLive();
+          smoothSince = 0;
+          log("smooth for 30 s: trying closer to live, new target " + live.target.toFixed(2) + " s");
+        }
+      }
+
+      if (++movieChecks % 5 !== 0) return;  // write a report line every 5 seconds
+      var here = { media: screenEl.currentTime, wall: now };
+      var speed = lastMovieCheck ? (here.media - lastMovieCheck.media) / ((here.wall - lastMovieCheck.wall) / 1000) : 0;
+      lastMovieCheck = here;
+      log("movie: " + Math.round(behind * 1000) + " ms behind newest (target " + live.target.toFixed(2) + " s, safe floor " + live.floor.toFixed(2) +
+          " s), playing at " + speed.toFixed(2) + "x, " + (screenEl.webkitDroppedFrameCount || 0) + " dropped, " +
+          screenEl.videoWidth + "x" + screenEl.videoHeight + (screenEl.paused ? ", PAUSED" : ""));
+    }, 1000);
+
+    // The TV remote's on-screen pointer: hide it after 3 seconds without
+    // movement, and show it again as soon as it moves or a button is pressed.
+    var pointerTimer = null, pointerHides = 0, pointerX = -1, pointerY = -1;
+    var remoteSeen = { mousemove: 0, mousedown: 0, keydown: 0, keys: {} };  // what the remote sends us (for the log)
+    // Some TV browsers draw the pointer themselves, so CSS can't hide it. This JVC's
+    // (Seraphic Sraf) has its own commands for that: sraf_ext.view.hideCursor() and
+    // showCursor(). We look for any "hide/show cursor" command in sraf_ext.view.
+    var srafPointerHidden = false, srafPointerReported = false;
+    function srafPointer(show) {
+      var used = "";
+      try {
+        var v = window.sraf_ext && window.sraf_ext.view;
+        var want = new RegExp((show ? "show" : "hide") + ".*cursor|cursor.*" + (show ? "show" : "hide"), "i");
+        if (v) for (var k in v) if (typeof v[k] === "function" && want.test(k)) { v[k](); used = "sraf_ext.view." + k; break; }
+      } catch (err) { used = "failed: " + err.message; }
+      if (used && !srafPointerReported) { srafPointerReported = true; log("TV pointer " + (show ? "shown" : "hidden") + " with " + used); }
+      srafPointerHidden = !show && used.indexOf("sraf_ext") === 0;
+    }
+    function pointerActive(e) {
+      // Old Chrome (like this TV's) sends fake "mouse moved" events whenever the page
+      // changes, even when the pointer stands still. Only a real change of position counts.
+      if (e && e.type === "mousemove") {
+        if (e.screenX === pointerX && e.screenY === pointerY) return;
+        pointerX = e.screenX; pointerY = e.screenY;
+      }
+      if (e && remoteSeen[e.type] !== undefined) remoteSeen[e.type]++;
+      if (e && e.type === "keydown") remoteSeen.keys[e.keyCode] = true;
+      document.documentElement.className = "";
+      if (srafPointerHidden) srafPointer(true);
+      clearTimeout(pointerTimer);
+      pointerTimer = setTimeout(function () { document.documentElement.className = "no-pointer"; srafPointer(false); pointerHides++; }, 3000);
+    }
+    document.addEventListener("mousemove", pointerActive);
+    document.addEventListener("mousedown", pointerActive);
+    document.addEventListener("keydown", pointerActive);
+    pointerActive();
+    // Every 10 s, if the remote was used: what arrived, and whether we tried to hide the pointer.
+    setInterval(function () {
+      if (!remoteSeen.mousemove && !remoteSeen.mousedown && !remoteSeen.keydown) return;
+      log("remote: " + remoteSeen.mousemove + " pointer moves, " + remoteSeen.mousedown + " clicks, " + remoteSeen.keydown +
+          " key presses (codes " + Object.keys(remoteSeen.keys).join(",") + "); pointer hidden " + pointerHides + " times, now " +
+          (document.documentElement.className === "no-pointer" ? "hidden" : "shown"));
+      remoteSeen = { mousemove: 0, mousedown: 0, keydown: 0, keys: {} };
+      pointerHides = 0;
+    }, 10000);
+  </script>
+</body>
+</html>

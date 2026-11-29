@@ -1,0 +1,147 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Beam – deep TV check</title>
+  <style>
+    body { margin: 0; padding: 30px 50px; background: #0d1417; color: #e7f2f1; font-family: sans-serif; font-size: 20px; }
+    h1 { margin: 0 0 8px; font-size: 40px; color: #3cc5b9; }
+    #status { font-size: 28px; margin-bottom: 16px; }
+    #log { font-family: monospace; font-size: 16px; white-space: pre-wrap; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <h1>Beam deep TV check</h1>
+  <div id="status">Running tests, please wait about 30 seconds…</div>
+  <div id="log"></div>
+
+  <script>
+    // Deeper capability check for TVs whose browser has no working WebRTC.
+    // Finds out which other live-video methods could work: Media Source formats
+    // (really tried, not just asked), HLS, picture-by-picture JPEG decode speed,
+    // Web Audio, and the TV's download speed over Wi-Fi.
+    // Old-style JavaScript only, so it runs on 2015-era TV browsers.
+    var out = { page: "deep-check", ua: navigator.userAgent };
+    var logEl = document.getElementById("log");
+    function note(text) { logEl.appendChild(document.createTextNode(text + "\n")); }
+
+    var types = [
+      'video/mp4', 'video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="avc1.42001E"', 'video/mp4; codecs="avc1.4D401E"',
+      'video/mp4; codecs="avc1.4D401F"', 'video/mp4; codecs="avc1.64001F"', 'video/mp4; codecs="avc1.640028"',
+      'video/mp4; codecs="avc1.42E01E, mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"', 'video/mp2t',
+      'video/mp2t; codecs="avc1.42E01E, mp4a.40.2"', 'video/webm', 'video/webm; codecs="vp8"', 'video/webm; codecs="vp8, vorbis"',
+      'video/webm; codecs="vp9"', 'audio/webm; codecs="opus"', 'audio/webm; codecs="vorbis"', 'audio/mpeg',
+      'application/vnd.apple.mpegurl', 'application/x-mpegURL'
+    ];
+
+    // 1. Media Source: ask, and also really try to create a buffer for each type.
+    function checkMediaSource(done) {
+      var MS = window.MediaSource || window.WebKitMediaSource;
+      out.mediaSource = MS ? (window.MediaSource ? "standard" : "prefixed") : "missing";
+      out.mseAsk = {}; out.mseReal = {}; out.canPlay = {};
+      var v = document.createElement("video");
+      for (var i = 0; i < types.length; i++) {
+        out.canPlay[types[i]] = v.canPlayType(types[i]) || "no";
+        if (MS && MS.isTypeSupported) out.mseAsk[types[i]] = MS.isTypeSupported(types[i]);
+      }
+      if (!MS) return done();
+      var ms = new MS();
+      var video = document.createElement("video");
+      video.src = URL.createObjectURL(ms);
+      var opened = false;
+      var onOpen = function () {
+        if (opened) return; opened = true;
+        for (var j = 0; j < types.length; j++) {
+          try { ms.addSourceBuffer(types[j]); out.mseReal[types[j]] = "ok"; }
+          catch (e) { out.mseReal[types[j]] = e.name || "error"; }
+        }
+        note("Media Source tried with " + types.length + " formats");
+        done();
+      };
+      ms.addEventListener("sourceopen", onOpen); ms.addEventListener("webkitsourceopen", onOpen);
+      setTimeout(function () { if (!opened) { opened = true; out.mseReal = "sourceopen never fired"; note("Media Source never opened"); done(); } }, 4000);
+    }
+
+    // 2. How fast can this TV decode and draw a 960x540 JPEG picture?
+    function checkJpegSpeed(done) {
+      var c = document.createElement("canvas"); c.width = 960; c.height = 540;
+      var g = c.getContext("2d");
+      for (var y = 0; y < 540; y += 20) for (var x = 0; x < 960; x += 20) {
+        g.fillStyle = "rgb(" + ((x * 7 + y * 3) % 255) + "," + ((x + y * 5) % 255) + "," + ((x * 3 + y) % 255) + ")"; g.fillRect(x, y, 20, 20);
+      }
+      g.fillStyle = "#fff"; g.font = "24px sans-serif";
+      for (var k = 0; k < 15; k++) g.fillText("The quick brown fox jumps over the lazy dog " + k, 20, 40 + k * 32);
+      var url = c.toDataURL("image/jpeg", 0.7);
+      out.jpegBytes = Math.round(url.length * 0.75);
+      var screen = document.createElement("canvas"); screen.width = 960; screen.height = 540;
+      var sg = screen.getContext("2d");
+      var n = 0, total = 30, start = Date.now();
+      var next = function () {
+        var img = new Image();
+        img.onload = function () {
+          sg.drawImage(img, 0, 0);
+          if (++n < total) next();
+          else { out.jpegMsPerFrame = Math.round((Date.now() - start) / total); note("JPEG 960x540: " + out.jpegMsPerFrame + " ms per picture"); done(); }
+        };
+        img.onerror = function () { out.jpegMsPerFrame = "error"; done(); };
+        img.src = url;
+      };
+      next();
+    }
+
+    // 3. Web Audio, for playing sound sent as raw samples.
+    function checkAudio(done) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      out.webAudio = AC ? (window.AudioContext ? "standard" : "prefixed") : "missing";
+      if (AC) {
+        try {
+          var ac = new AC();
+          out.audioSampleRate = ac.sampleRate;
+          out.scriptProcessor = typeof ac.createScriptProcessor === "function";
+          out.audioWorklet = !!ac.audioWorklet;
+          if (ac.close) ac.close();
+        } catch (e) { out.webAudio = "error: " + e.message; }
+      }
+      done();
+    }
+
+    // 4. Download speed over the TV's network connection (4 MB test file).
+    function checkSpeed(done) {
+      var x = new XMLHttpRequest();
+      var start = Date.now();
+      x.open("GET", "/speed.bin?" + start, true);
+      x.responseType = "arraybuffer";
+      x.onload = function () {
+        var secs = (Date.now() - start) / 1000;
+        var bytes = x.response ? x.response.byteLength : 0;
+        out.downloadMbps = Math.round(bytes * 8 / secs / 1e5) / 10;
+        note("Download speed: " + out.downloadMbps + " Mbit/s");
+        // Round trip time with tiny requests.
+        var times = [], i = 0;
+        var ping = function () {
+          var p = new XMLHttpRequest(), t0 = Date.now();
+          p.open("GET", "/p2.html?ping=" + t0 + i, true);
+          p.onload = function () { times.push(Date.now() - t0); if (++i < 8) ping(); else { times.sort(function (a, b) { return a - b; }); out.httpRoundTripMs = times[4]; note("Round trip: " + out.httpRoundTripMs + " ms"); done(); } };
+          p.onerror = function () { done(); };
+          p.send();
+        };
+        ping();
+      };
+      x.onerror = function () { out.downloadMbps = "error"; done(); };
+      x.send();
+    }
+
+    function report() {
+      var x = new XMLHttpRequest();
+      x.open("POST", "/probe", true);
+      x.setRequestHeader("Content-Type", "application/json");
+      x.onreadystatechange = function () {
+        if (x.readyState === 4) document.getElementById("status").innerHTML = x.status === 200 ? "Done! Results sent to the laptop." : "Done, but sending failed (" + x.status + ").";
+      };
+      x.send(JSON.stringify(out));
+    }
+
+    checkMediaSource(function () { checkJpegSpeed(function () { checkAudio(function () { checkSpeed(report); }); }); });
+  </script>
+</body>
+</html>
