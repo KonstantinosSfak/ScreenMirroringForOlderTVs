@@ -3,10 +3,13 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
@@ -44,6 +47,10 @@ type sample struct {
 type viewer struct {
 	ch      chan sample
 	waitKey bool // after a viewer falls behind, skip ahead to the next keyframe
+	since   time.Time
+	// The video time (90 kHz) of the first and the newest frame sent to this
+	// viewer, so a TV page can work out how far behind live its player is.
+	firstPTS, lastPTS atomic.Int64
 }
 
 // liveStream fans the laptop's samples out to every connected viewer.
@@ -100,11 +107,25 @@ func (s *liveStream) receive(msg []byte) bool {
 }
 
 func (s *liveStream) addViewer() *viewer {
-	v := &viewer{ch: make(chan sample, 300), waitKey: true}
+	v := &viewer{ch: make(chan sample, 300), waitKey: true, since: time.Now()}
+	v.firstPTS.Store(-1)
 	s.mu.Lock()
 	s.viewers[v] = true
 	s.mu.Unlock()
 	return v
+}
+
+// newestViewer is the most recently connected TV video player, or nil.
+func (s *liveStream) newestViewer() *viewer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var newest *viewer
+	for v := range s.viewers {
+		if newest == nil || v.since.After(newest.since) {
+			newest = v
+		}
+	}
+	return newest
 }
 
 func (s *liveStream) removeViewer(v *viewer) {
@@ -124,9 +145,9 @@ func (s *liveStream) reset() {
 }
 
 // nullPackets are MPEG-TS "nothing" packets (PID 0x1FFF), which every player
-// reads and throws away. We send a few when no video has gone out for a while.
+// reads and throws away. We use them to keep the data rate steady (see handleLive).
 var nullPackets = func() []byte {
-	const n = 7
+	const n = 64
 	b := make([]byte, 188*n)
 	for i := range b {
 		b[i] = 0xFF
@@ -137,9 +158,24 @@ var nullPackets = func() []byte {
 	return b
 }()
 
-// handleLive serves /live/<code>.ts: the room's live stream as MPEG-TS.
+// countingWriter counts the bytes that go out to the TV.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// handleLive serves /live/<code>.ts: the room's live stream as MPEG-TS, and
+// /live/<code>.json: how much video the newest TV player connection has received.
 func handleLive(w http.ResponseWriter, r *http.Request) {
-	code := strings.TrimSuffix(r.PathValue("name"), ".ts")
+	name := r.PathValue("name")
+	info := strings.HasSuffix(name, ".json")
+	code := strings.TrimSuffix(strings.TrimSuffix(name, ".ts"), ".json")
 	mu.Lock()
 	rm := rooms[code]
 	mu.Unlock()
@@ -147,16 +183,27 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if info {
+		handleLiveInfo(w, rm)
+		return
+	}
+
+	note := fmt.Sprintf("live video asked for: %s %s, Range %q, player %q", r.Method, r.URL.Path, r.Header.Get("Range"), r.UserAgent())
+	probeNote(r.RemoteAddr, note)
 
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-cache")
+	if r.Method == http.MethodHead { // a player only checking what's there: headers, no endless body
+		return
+	}
 	flusher, _ := w.(http.Flusher)
 
 	videoTrack := &mpegts.Track{Codec: &mpegts.CodecH264{}}
 	soundTrack := &mpegts.Track{Codec: &mpegts.CodecMPEG4Audio{Config: mpeg4audio.Config{
 		Type: mpeg4audio.ObjectTypeAACLC, SampleRate: 48000, ChannelConfig: 2,
 	}}}
-	out := bufio.NewWriterSize(w, 64<<10)
+	sentBytes := &countingWriter{w: w}
+	out := bufio.NewWriterSize(sentBytes, 64<<10)
 	ts := mpegts.NewWriter(out, []*mpegts.Track{videoTrack, soundTrack})
 	if err := ts.Initialize(); err != nil {
 		return
@@ -164,26 +211,46 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 
 	v := rm.stream.addViewer()
 	defer rm.stream.removeViewer(v)
+	started := time.Now()
+	defer func() {
+		probeNote(r.RemoteAddr, fmt.Sprintf("live video connection closed after %.1f s (%s)", time.Since(started).Seconds(), r.UserAgent()))
+	}()
 	log.Printf("room %s: TV video player connected (%s)", code, r.UserAgent())
 	defer log.Printf("room %s: TV video player left", code)
 
-	// Keep the connection alive when no video comes for a while (for example
-	// while the laptop skips ahead to catch up): the JVC's player gives up with a
-	// "network error" after a few seconds of silence and never tries again.
-	keepAlive := time.NewTicker(250 * time.Millisecond)
-	defer keepAlive.Stop()
-	lastWrite := time.Now()
+	// A steady data rate. The JVC's TV-style player (GStreamer) judges its reserve
+	// by the amount of DATA waiting, not by seconds. When the laptop screen stands
+	// still, the video shrinks to ~2 Mbit/s, the player thinks it is running out,
+	// and stops for seconds to refill. So we top the stream up to a steady
+	// 10 Mbit/s with null packets, like TV broadcasts do. This also keeps the
+	// connection alive while the laptop skips ahead (the JVC's players give up
+	// with a "network error" after a few seconds without any data).
+	const padRate = 10_000_000 / 8 // bytes per second
+	pad := time.NewTicker(20 * time.Millisecond)
+	defer pad.Stop()
+	padStart, padBase := time.Now(), sentBytes.n
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-keepAlive.C:
-			if time.Since(lastWrite) < 250*time.Millisecond {
+		case <-pad.C:
+			missing := padBase + int64(time.Since(padStart).Seconds()*padRate) - sentBytes.n
+			if missing > padRate/2 || missing < -padRate/4 {
+				// Far behind (the network was slow for a moment: don't burst) or far
+				// ahead (a burst of big frames: don't save it up): count afresh from now.
+				padStart, padBase = time.Now(), sentBytes.n
 				continue
 			}
-			if _, err := out.Write(nullPackets); err != nil {
-				return
+			if missing < 188 {
+				continue
+			}
+			for missing >= 188 {
+				chunk := nullPackets[:min(len(nullPackets), int(missing/188)*188)]
+				if _, err := out.Write(chunk); err != nil {
+					return
+				}
+				missing -= int64(len(chunk))
 			}
 			if err := out.Flush(); err != nil {
 				return
@@ -191,10 +258,13 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 			if flusher != nil {
 				flusher.Flush()
 			}
-			lastWrite = time.Now()
 		case smp := <-v.ch:
 			var err error
 			if smp.video {
+				if v.firstPTS.Load() < 0 {
+					v.firstPTS.Store(smp.pts)
+				}
+				v.lastPTS.Store(smp.pts)
 				err = ts.WriteH264(videoTrack, smp.pts, smp.pts, smp.data)
 			} else {
 				err = ts.WriteMPEG4Audio(soundTrack, smp.pts, smp.data)
@@ -202,7 +272,6 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				err = out.Flush()
 			}
-			lastWrite = time.Now()
 			if err != nil {
 				return
 			}
@@ -211,4 +280,24 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// handleLiveInfo tells a TV page how much video its player connection has
+// received: sentMs = newest minus first frame time. A TV player that reports
+// only its play position (like the OIPF TV-style player) can then compute
+// how far behind live it is: sentMs - playPosition.
+func handleLiveInfo(w http.ResponseWriter, rm *room) {
+	w.Header().Set("Cache-Control", "no-cache")
+	v := rm.stream.newestViewer()
+	if v == nil || v.firstPTS.Load() < 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"sentMs": -1})
+		return
+	}
+	first, last := v.firstPTS.Load(), v.lastPTS.Load()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sentMs":      (last - first) / 90,
+		"firstMs":     first / 90,
+		"lastMs":      last / 90,
+		"connectedMs": time.Since(v.since).Milliseconds(),
+	})
 }

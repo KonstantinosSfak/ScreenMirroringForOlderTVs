@@ -31,14 +31,15 @@
     // constructor, callbacks instead of promises, "addstream" instead of
     // "track". The short file name is easy to type with a TV remote.
     //
-    // Some TVs list WebRTC but have it switched off. Then this page uses
-    // "compatibility mode": it asks the laptop to send the screen as JPEG
-    // pictures and the sound as raw samples over the WebSocket instead.
-    // Add ?frames to the address to force compatibility mode for testing.
-    //
-    // Add ?movie for "movie mode": the laptop sends real H.264 video that the
-    // TV's own video player plays with its hardware chip (smooth and sharp,
-    // but with more delay), instead of separate pictures.
+    // Some TVs list WebRTC but have it switched off. Then the laptop's Movie /
+    // Game buttons decide how the screen comes over the WebSocket instead:
+    //  - Movie: real H.264 video that the TV's own video player plays with its
+    //    hardware chip (smooth and sharp, about 1 s behind).
+    //  - Game ("pictures"): separate JPEG pictures + raw sound (almost no delay,
+    //    less sharp).
+    // For testing: ?old acts like an older TV even if WebRTC works; ?movie or
+    // ?frames also force that mode, whatever the laptop's buttons say. In movie
+    // mode, ?video forces the normal <video> player (see "Movie mode" below).
     // It also sends a step-by-step log to the server (probes.log) so problems
     // can be seen on the laptop.
 
@@ -49,7 +50,8 @@
     var statusEl = document.getElementById("status");
     var screenEl = document.getElementById("screen");
     var framesEl = document.getElementById("frames");
-    var movieWanted = location.search.indexOf("movie") !== -1;
+    var forcedMode = location.search.indexOf("movie") !== -1 ? "movie" : location.search.indexOf("frames") !== -1 ? "pictures" : null;
+    var actOld = !!forcedMode || location.search.indexOf("old") !== -1;
     var currentCode = null;
     var ws = null, pc = null;
 
@@ -75,7 +77,7 @@
 
     // Does WebRTC really work here? Some TVs list it but have it switched off.
     var webrtcWorks = false;
-    if (RTC && location.search.indexOf("frames") === -1) {
+    if (RTC && !actOld) {
       try { var testPeer = new RTC({ iceServers: [] }); testPeer.close(); webrtcWorks = true; }
       catch (e) { log("WebRTC is listed but doesn't work: " + e.message); }
     }
@@ -117,8 +119,9 @@
       ws.onmessage = function (e) {
         if (typeof e.data !== "string") { onBinary(e.data); return; }
         var msg = JSON.parse(e.data);
-        if (msg.type === "offer") { if (webrtcWorks && !movieWanted) answerLaptop(msg.sdp); else startFrames(); }
-        if (msg.type === "stream") startMovie();
+        if (msg.type === "offer") { if (webrtcWorks) answerLaptop(msg.sdp); else startFrames(); }
+        if (msg.type === "mode") switchMode(msg.mode);  // the laptop's Movie / Game choice (also when switched)
+        if (msg.type === "stream") switchMode("movie");  // older laptops' page
         if (msg.type === "bye") { log("laptop said bye"); showScreen(false); }
       };
     }
@@ -198,7 +201,7 @@
 
     function showScreen(on) {
       waitingEl.style.display = on ? "none" : "block";
-      screenEl.style.display = on && !framesOn ? "block" : "none";
+      screenEl.style.display = on && !framesOn && !av ? "block" : "none";
       framesEl.style.display = on && framesOn ? "block" : "none";
       if (!on) {
         closePeer();
@@ -224,8 +227,8 @@
     function startFrames() {
       stopFrames();
       framesOn = true;
-      log("asking the laptop for pictures instead of WebRTC");
-      ws.send(JSON.stringify({ type: "frames", width: window.innerWidth, height: window.innerHeight, mode: movieWanted ? "movie" : "pictures" }));
+      log("no WebRTC here: asking the laptop for movie or pictures" + (forcedMode ? " (address forces " + forcedMode + ")" : ""));
+      ws.send(JSON.stringify({ type: "frames", width: window.innerWidth, height: window.innerHeight, mode: forcedMode }));
       statusEl.innerHTML = "Connecting…";
     }
 
@@ -240,6 +243,14 @@
       }
       stat = { pictures: 0, bytes: 0, decodeMs: 0, drawMs: 0, skipped: 0, soundGaps: 0, soundSkips: 0 };
     }, 10000);
+
+    // The laptop chose (or switched to) movie or pictures.
+    function switchMode(mode) {
+      stopFrames();  // stops pictures, sound and the video player of the other mode
+      if (mode === "movie") { startMovie(); return; }
+      framesOn = true;
+      log("laptop chose pictures (game mode)");
+    }
 
     function stopFrames() {
       session++;
@@ -378,14 +389,43 @@
     }
 
     // ---------------- Movie mode: the TV's own video player ----------------
+    // Two players can show the live stream:
+    //  - the TV-style "A/V Control" player (OIPF/HbbTV) that TVs use for live
+    //    channels, used whenever the TV has one. On the JVC (GStreamer inside) it
+    //    plays ~0.5 s behind instead of ~1-1.5 s, without stalls.
+    //  - the normal <video> element otherwise.
+    // If the TV-style player fails on a TV, we switch to <video> by ourselves and
+    // remember it on that TV. ?video forces <video>; ?oipf makes the TV try again.
     var movieOn = false;
+    var oipfWanted = location.search.indexOf("video") === -1, oipfFailed = false;
+    // "2": a stream without sound once made the JVC wrongly remember a failure.
+    try {
+      if (location.search.indexOf("oipf") !== -1) { localStorage.removeItem("beamNoOipf2"); localStorage.removeItem("beamOipfSlow"); }
+      oipfFailed = localStorage.getItem("beamNoOipf2") === "1";
+    } catch (e) {}
+    function oipfSupported() {
+      try {
+        var f = window.oipfObjectFactory;
+        return !!(f && f.createVideoMpegObject && (f.isObjectSupported("video/mpeg") || f.isObjectSupported("video/mp2t")));
+      } catch (e) { return false; }
+    }
+    var av = null, avTimer = null, avPoll = null, avLastState = -1;  // the TV-style player, while used
+    var avTypes = ["video/mpeg", "video/mp2t"], avTypeIndex = 0;
+    var sent = { sentMs: -1, lastMs: -1 };  // how much video the server sent to the player (asked every second)
+
+    // The full address: TV-style players get it as text and don't fill in the
+    // missing "http://<laptop>:8080" part the way <video> does.
+    function streamUrl() { return location.protocol + "//" + location.host + "/live/" + currentCode + ".ts"; }
 
     function startMovie() {
       framesOn = false;
       movieOn = true;
-      playingSince = 0; lastCatchup = 0; smoothSince = 0; progress = { time: -1, at: Date.now() };
+      playingSince = 0; lastCatchup = 0; smoothSince = 0; progress = { time: -1, at: Date.now() }; everMoved = false;
+      var useAv = oipfWanted && !oipfFailed && oipfSupported();
+      live = loadLive(useAv ? "-oipf" : "");  // each kind of player learns its own safe delay
+      if (useAv) { startAv(); return; }
       log("opening the live video stream");
-      screenEl.src = "/live/" + currentCode + ".ts";
+      screenEl.src = streamUrl();
       var playing = screenEl.play();
       if (playing && playing.catch) playing.catch(function (e) { log("play() refused: " + e.message); });
     }
@@ -393,36 +433,169 @@
     function stopMovie() {
       if (!movieOn) return;
       movieOn = false;
+      clearTimeout(restartPending); restartPending = null;
+      if (av) stopAv();
       screenEl.removeAttribute("src");
       screenEl.load();
     }
 
+    function moviePlaying(size) {
+      log("video playing (" + size + ")");
+      if (!playingSince) playingSince = Date.now();
+      showScreen(true);
+    }
+    function movieWaiting() {
+      var behind = movieBehind();
+      log("video player waiting for data (" + (behind < 0 ? "?" : Math.round(behind * 1000)) + " ms buffered)");
+      if (playingSince) movieStalled();  // it had been playing, so this is a stall, not the start
+    }
+
     screenEl.addEventListener("playing", function () {
-      if (movieOn) {
-        log("video playing (" + screenEl.videoWidth + "x" + screenEl.videoHeight + ")");
-        if (!playingSince) playingSince = Date.now();
-        showScreen(true);
-      }
+      if (movieOn && !av) moviePlaying(screenEl.videoWidth + "x" + screenEl.videoHeight);
     });
     screenEl.addEventListener("resize", function () {  // e.g. the laptop's video went fullscreen
-      if (movieOn) log("video size now " + screenEl.videoWidth + "x" + screenEl.videoHeight);
+      if (movieOn && !av) log("video size now " + screenEl.videoWidth + "x" + screenEl.videoHeight);
     });
-    screenEl.addEventListener("waiting", function () {
-      if (!movieOn) return;
-      log("video player waiting for data (" + Math.round(movieBehind() * 1000) + " ms buffered)");
-      if (playingSince) movieStalled();  // it had been playing, so this is a stall, not the start
-    });
+    screenEl.addEventListener("waiting", function () { if (movieOn && !av) movieWaiting(); });
     screenEl.addEventListener("error", function () {
-      if (!movieOn) return;
+      if (!movieOn || av) return;
       log("video player error, code " + (screenEl.error ? screenEl.error.code : "?"));
       setTimeout(function () { restartMovie("player error"); }, 1000);
     });
 
-    // How many seconds of received video are waiting in the player (= the delay it adds).
+    // ---- the TV-style player (experiment) ----
+    function startAv() {
+      var type = avTypes[avTypeIndex], f = window.oipfObjectFactory;
+      log("opening the live video stream in the TV-style player (" + type + ")");
+      try {
+        var supported = [];
+        for (var i = 0; i < avTypes.length; i++) {
+          try { supported.push(avTypes[i] + " " + f.isObjectSupported(avTypes[i])); } catch (e) { supported.push(avTypes[i] + " ?"); }
+        }
+        log("TV-style player supports: " + supported.join(", ") + "; address " + streamUrl());
+        av = null;
+        try { if (f.createVideoMpegObject) av = f.createVideoMpegObject(); } catch (e) { log("createVideoMpegObject failed: " + e.message); }
+        if (!av) av = document.createElement("object");
+        try { av.setAttribute("type", type); } catch (e) {}
+        av.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;z-index:0";
+        document.body.appendChild(av);  // it must be in the page to show video
+        seeThrough(true);               // it draws video BEHIND the page, so the page must let it show
+        avLastState = -1;
+        av.onPlayStateChange = avStateChanged;
+        try { av.addEventListener("PlayStateChange", avStateChanged, false); } catch (e) {}
+        av.data = streamUrl();
+        var lowLatency = "not available";
+        try { if (typeof av.setBufferingStrategy === "function") lowLatency = String(av.setBufferingStrategy("low_latency")); } catch (e) { lowLatency = "error " + e.message; }
+        log("TV-style player: low_latency setting " + lowLatency + ", reserve reading " +
+            (typeof av.getAvailablePlayTime === "function" ? "available" : "not available") +
+            ", speeds " + (av.playSpeeds ? String(av.playSpeeds) : "?"));
+        av.play(1);
+        avTimer = setTimeout(function () {
+          if (!av || avLastState === 1) return;
+          // A slow start can also be the stream's fault, so it only counts as "this TV's
+          // player doesn't work" after it happened twice in a row.
+          var slow = 1;
+          try { slow = (parseInt(localStorage.getItem("beamOipfSlow"), 10) || 0) + 1; localStorage.setItem("beamOipfSlow", String(slow)); } catch (e) {}
+          avFailed("it did not start playing within 15 s (state " + av.playState + ", " + slow + " time(s) in a row)", slow >= 2);
+        }, 15000);
+        avPoll = setInterval(askSent, 1000);
+      } catch (e) {
+        avFailed("could not start it: " + e.message, true);
+      }
+    }
+
+    function stopAv() {
+      clearTimeout(avTimer); clearInterval(avPoll);
+      var old = av, t0 = Date.now(), steps = [];
+      av = null;
+      // Each step is timed: on the JVC, closing a player that never connected froze the page for ~30 s.
+      try { old.stop(); } catch (e) {}
+      steps.push("stop " + (Date.now() - t0) + " ms");
+      try { old.data = ""; } catch (e) {}
+      steps.push("clear " + (Date.now() - t0) + " ms");
+      try { old.parentNode.removeChild(old); } catch (e) {}  // frees the TV's video decoder
+      steps.push("remove " + (Date.now() - t0) + " ms");
+      log("TV-style player closed: " + steps.join(", "));
+      seeThrough(false);
+    }
+
+    // The TV-style player doesn't work (now): use the normal <video> player instead.
+    // remember: also next time on this TV.
+    function avFailed(why, remember) {
+      log("TV-style player doesn't work here (" + why + "): using the normal player" + (remember ? ", also next time" : " this time"));
+      oipfFailed = true;
+      if (remember) try { localStorage.setItem("beamNoOipf2", "1"); } catch (e) {}
+      if (!movieOn) return;
+      stopMovie();
+      startMovie();
+    }
+
+    function avStateChanged() {
+      if (!av) return;
+      var st = av.playState;
+      if (st === avLastState) return;  // both ways of listening may report the same change
+      avLastState = st;
+      var names = ["stopped", "playing", "paused", "connecting", "buffering", "finished", "error"];
+      log("TV-style player: " + (names[st] || st) + (st === 6 ? " (error " + av.error + ")" : ""));
+      if (st === 1) {
+        clearTimeout(avTimer);
+        try { localStorage.removeItem("beamOipfSlow"); } catch (e) {}
+        moviePlaying("TV-style player");
+      }
+      else if (st === 4) movieWaiting();
+      else if (st === 6) {
+        if (av.error === 0 && avTypeIndex + 1 < avTypes.length) {  // "format not supported": try the other name for TS
+          avTypeIndex++;
+          stopAv();
+          startAv();
+          return;
+        }
+        if (playingSince) setTimeout(function () { restartMovie("TV-style player error " + (av ? av.error : "")); }, 1000);
+        else avFailed("error " + av.error, true);
+      } else if (st === 5 && playingSince) restartMovie("TV-style player finished");
+    }
+
+    function seeThrough(on) {
+      document.documentElement.style.background = on ? "transparent" : "";
+      document.body.style.background = on ? "transparent" : "";
+      if (on) { screenEl.style.display = "none"; framesEl.style.display = "none"; }
+    }
+
+    // Ask the server how much video it has sent to the player.
+    function askSent() {
+      var x = new XMLHttpRequest();
+      x.open("GET", "/live/" + currentCode + ".json?" + Date.now(), true);
+      x.onload = function () { try { sent = JSON.parse(x.responseText); } catch (e) {} };
+      x.send();
+    }
+
+    // How many seconds of received video are waiting in the player (= the delay
+    // it adds), or -1 if we can't tell.
     function movieBehind() {
+      if (av) {
+        try {
+          if (typeof av.getAvailablePlayTime === "function") {
+            var reserve = av.getAvailablePlayTime(true);
+            if (typeof reserve === "number" && reserve >= 0) return reserve / 1000;
+          }
+        } catch (e) {}
+        // Otherwise: video sent by the server minus the player's position. The
+        // position may count from the first frame or use the stream's own clock.
+        var pos = av.playPosition;
+        if (typeof pos !== "number" || isNaN(pos) || pos <= 0 || sent.sentMs < 0) return -1;
+        var fromFirst = (sent.sentMs - pos) / 1000, fromClock = (sent.lastMs - pos) / 1000;
+        if (fromFirst > -0.5 && fromFirst < 20) return Math.max(0, fromFirst);
+        if (fromClock > -0.5 && fromClock < 20) return Math.max(0, fromClock);
+        return -1;
+      }
       var b = screenEl.buffered;
       return b.length ? b.end(b.length - 1) - screenEl.currentTime : 0;
     }
+    function playerTime() {  // the player's position in seconds, or NaN if it doesn't tell us
+      if (av) return typeof av.playPosition === "number" && av.playPosition > 0 ? av.playPosition / 1000 : NaN;
+      return screenEl.currentTime;
+    }
+    function playerRunning() { return av ? av.playState === 1 : !screenEl.paused; }
 
     // Staying close to live, on any TV. Every TV's player keeps its own reserve of
     // video (this JVC: ~3 s) and ignores "jump ahead" and "play faster". So we ask
@@ -432,22 +605,36 @@
     // drops below ~0.8 s). We don't know that level for other TVs, so we LEARN it:
     // aim for a target delay; after 30 s of smooth playing, try a bit closer; if the
     // player ever stalls, back off and never go that low again. What we learn is
-    // remembered on this TV for next time.
-    var live = loadLive();  // { target: seconds behind to aim for, floor: lowest target known to be safe }
-    function loadLive() {
-      // "beamLive2": earlier learning was spoiled by the laptop pausing on still screens (fixed), so start fresh.
-      try { var s = JSON.parse(localStorage.getItem("beamLive2")); if (s && s.target > 0) return s; } catch (e) {}
+    // remembered on this TV for next time (separately for each kind of player).
+    // "3": earlier learning was spoiled by false alarms that are fixed now (still
+    // screens sending too little data, and a server restart), so start fresh.
+    var liveKey = "beamLive3";
+    var live = loadLive("");    // { target: seconds behind to aim for, floor: lowest target known to be safe }
+    function loadLive(kind) {
+      liveKey = "beamLive3" + kind;
+      try { var s = JSON.parse(localStorage.getItem(liveKey)); if (s && s.target > 0) return s; } catch (e) {}
       return { target: 1.5, floor: 0.4 };
     }
-    function saveLive() { try { localStorage.setItem("beamLive2", JSON.stringify(live)); } catch (e) {} }
+    function saveLive() { try { localStorage.setItem(liveKey, JSON.stringify(live)); } catch (e) {} }
 
     var movieChecks = 0, lastMovieCheck = null, playingSince = 0, lastCatchup = 0, smoothSince = 0, lastStall = 0;
-    var progress = { time: -1, at: 0 }, lastRestart = 0, traceUntil = 0;
+    var progress = { time: -1, at: 0 }, everMoved = false, lastRestart = 0, traceUntil = 0, restartPending = null;
 
     // Self-repair: if the TV's player breaks (an error) or stops moving for 10 s,
-    // open the video stream again instead of leaving a black screen.
-    function restartMovie(why) {
-      if (!movieOn || Date.now() - lastRestart < 15000) return;
+    // open the video stream again instead of leaving a black screen. At most once
+    // every 15 s; a restart asked for sooner waits for its turn instead of being
+    // dropped. stillNeeded (optional) checks again at that time.
+    function restartMovie(why, stillNeeded) {
+      if (!movieOn) return;
+      var wait = 15000 - (Date.now() - lastRestart);
+      if (wait > 0) {
+        if (!restartPending) restartPending = setTimeout(function () {
+          restartPending = null;
+          if (!stillNeeded || stillNeeded()) restartMovie(why, stillNeeded);
+        }, wait);
+        return;
+      }
+      clearTimeout(restartPending); restartPending = null;
       lastRestart = Date.now();
       log("restarting the video stream: " + why);
       stopMovie();
@@ -465,15 +652,30 @@
       log("player stalled at target " + was.toFixed(2) + " s; this TV needs more: new target " + live.target.toFixed(2) + " s");
     }
 
+    function playerInfo() {
+      if (av) return "TV-style player state " + av.playState + ", position " + av.playPosition + " ms, server sent " + sent.sentMs +
+                     " ms (clock " + sent.lastMs + " ms)";
+      return (screenEl.webkitDroppedFrameCount || 0) + " dropped, " + screenEl.videoWidth + "x" + screenEl.videoHeight +
+             (screenEl.paused ? ", PAUSED" : "");
+    }
+
     setInterval(function () {
       if (!movieOn) { lastMovieCheck = null; return; }
-      var b = screenEl.buffered;
-      if (!b.length) { if (++movieChecks % 5 === 0) log("movie: nothing buffered yet (readyState " + screenEl.readyState + ")"); return; }
       var behind = movieBehind(), now = Date.now();
-      if (screenEl.currentTime !== progress.time) progress = { time: screenEl.currentTime, at: now };
-      else if (playingSince && now - progress.at > 10000) restartMovie("the player has not moved for 10 s");
+      if (behind < 0 || (!av && !screenEl.buffered.length)) {
+        if (++movieChecks % 5 === 0) log("movie: no delay reading yet (" + playerInfo() + ")");
+        return;
+      }
+      // The "has it frozen?" check only counts once the position has been seen moving
+      // (some TV players report a position that never changes, even while playing).
+      var t = playerTime();
+      if (!isNaN(t)) {
+        if (t !== progress.time) { if (progress.time !== -1) everMoved = true; progress = { time: t, at: now }; }
+        else if (everMoved && playingSince && now - progress.at > 10000)
+          restartMovie("the player has not moved for 10 s", function () { return Date.now() - progress.at > 10000; });
+      }
       if (now < traceUntil) log("  after skip: " + Math.round(behind * 1000) + " ms behind");  // how the reserve drains
-      var settled = !screenEl.paused && playingSince && now - playingSince > 3000 && now - lastCatchup > 8000;
+      var settled = playerRunning() && playingSince && now - playingSince > 3000 && now - lastCatchup > 8000;
       if (settled && behind > live.target + 0.2) {
         // Too far behind: skip ahead. At most 3 s at a time: a longer silence makes
         // some TV players think the connection died. A bigger backlog takes two steps.
@@ -493,12 +695,11 @@
       }
 
       if (++movieChecks % 5 !== 0) return;  // write a report line every 5 seconds
-      var here = { media: screenEl.currentTime, wall: now };
-      var speed = lastMovieCheck ? (here.media - lastMovieCheck.media) / ((here.wall - lastMovieCheck.wall) / 1000) : 0;
+      var here = { media: t, wall: now };
+      var speed = lastMovieCheck && !isNaN(t) ? (here.media - lastMovieCheck.media) / ((here.wall - lastMovieCheck.wall) / 1000) : 0;
       lastMovieCheck = here;
       log("movie: " + Math.round(behind * 1000) + " ms behind newest (target " + live.target.toFixed(2) + " s, safe floor " + live.floor.toFixed(2) +
-          " s), playing at " + speed.toFixed(2) + "x, " + (screenEl.webkitDroppedFrameCount || 0) + " dropped, " +
-          screenEl.videoWidth + "x" + screenEl.videoHeight + (screenEl.paused ? ", PAUSED" : ""));
+          " s), playing at " + speed.toFixed(2) + "x, " + playerInfo());
     }, 1000);
 
     // The TV remote's on-screen pointer: hide it after 3 seconds without

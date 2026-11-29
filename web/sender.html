@@ -10,6 +10,9 @@
     input { font-size: 20px; width: 5ch; padding: 6px 8px; letter-spacing: 4px; }
     button { font-size: 16px; padding: 10px 18px; cursor: pointer; }
     video { width: 100%; margin-top: 16px; background: #000; border-radius: 8px; }
+    .mode[aria-pressed="true"] { background: #1d6f68; color: #fff; border: 1px solid #1d6f68; }
+    .mode { background: #f2f2f2; border: 1px solid #ccc; border-radius: 6px; }
+    .hint { color: #666; font-size: 14px; margin: 6px 0 0; }
   </style>
 </head>
 <body>
@@ -20,6 +23,13 @@
     <button id="share">Share my screen</button>
     <button id="stop" hidden>Stop</button>
   </div>
+  <div class="row" style="margin-top: 14px">
+    <span>Mode:</span>
+    <button class="mode" data-mode="movie" aria-pressed="true">🎬 Movie</button>
+    <button class="mode" data-mode="pictures" aria-pressed="false">🎮 Game</button>
+  </div>
+  <p class="hint">Movie: sharp and smooth, about 1 second behind. Game: almost no delay, less sharp.<br>
+     Only older TVs need this choice. TVs with a modern browser always get both. You can switch while sharing.</p>
   <p id="status">Type the code shown on your TV.</p>
   <video id="preview" autoplay muted playsinline></video>
 
@@ -43,6 +53,37 @@
       username: "beam",
       credential: "beam",
     }];
+
+    // ---------------- Movie / Game buttons (for older TVs) ----------------
+    // Movie = H.264 video for the TV's own player (sharp, ~1 s behind).
+    // Game = separate pictures (almost no delay, less sharp). Remembered on this laptop.
+    const modeBtns = [...document.querySelectorAll(".mode")];
+    let chosenMode = "movie";
+    try { chosenMode = localStorage.getItem("beamMode") === "pictures" ? "pictures" : "movie"; } catch {}
+    let oldTV = null;  // what an older TV asked for ({type:"frames", width, height, mode?}) while sharing
+
+    function showMode() { for (const b of modeBtns) b.setAttribute("aria-pressed", String(b.dataset.mode === chosenMode)); }
+    showMode();
+    for (const b of modeBtns) b.addEventListener("click", () => {
+      if (b.dataset.mode === chosenMode) return;
+      chosenMode = b.dataset.mode;
+      try { localStorage.setItem("beamMode", chosenMode); } catch {}
+      showMode();
+      if (oldTV) {  // sharing with an older TV: switch now (also retries after a failed start)
+        if (oldTV.mode) statusEl.textContent = "The TV's address picks the mode (it ends in ?movie or ?frames).";
+        else startOldTVMode();  // switch right away, while sharing
+      }
+    });
+
+    // Start (or switch to) the chosen way of sending, for a TV without WebRTC.
+    function startOldTVMode() {
+      if (frames) { frames.stop(); frames = null; }
+      const mode = oldTV.mode || chosenMode;  // the TV's address can force one, for testing
+      if (mode === "movie") startMovie(oldTV); else startFrames(oldTV);
+    }
+
+    const NO_SOUND_HINT = " No sound is shared: to get sound, press Stop, share again and tick " +
+                          "“Also share system audio” (whole screen) or “Also share tab audio” (a tab).";
 
     shareBtn.addEventListener("click", startSharing);
     stopBtn.addEventListener("click", stopSharing);
@@ -103,9 +144,10 @@
           clearTimeout(answerTimer);
           pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).catch(console.error);
         }
-        if (msg.type === "frames" && stream && !frames) {
+        if (msg.type === "frames" && stream && !frames) {  // an older TV: no WebRTC
           clearTimeout(answerTimer);
-          if (msg.mode === "movie") startMovie(msg); else startFrames(msg);
+          oldTV = msg;
+          startOldTVMode();
         }
         if (msg.type === "ack" && frames) frames.ack();
         if (msg.type === "catchup" && frames && frames.catchup) frames.catchup(msg.ms);
@@ -161,6 +203,7 @@
     function stopSharing() {
       clearTimeout(answerTimer);
       if (frames) { frames.stop(); frames = null; }
+      oldTV = null;
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "bye" }));
       if (ws) ws.close();
       if (pc) pc.close();
@@ -187,7 +230,8 @@
       if (pc) { pc.close(); pc = null; }
       try {
         frames = createFrameSender(tv);
-        statusEl.textContent = "Your screen is on the TV! (compatibility mode)";
+        ws.send(JSON.stringify({ type: "mode", mode: "pictures" }));  // the TV gets ready (before the first picture arrives)
+        statusEl.textContent = "Your screen is on the TV! (🎮 game mode)" + (stream.getAudioTracks().length ? "" : NO_SOUND_HINT);
       } catch (err) {
         console.error(err);
         statusEl.textContent = "This browser can't send pictures to this TV: " + err.message;
@@ -195,7 +239,9 @@
     }
 
     function createFrameSender(tv) {
-      const videoTrack = stream.getVideoTracks()[0];
+      // A copy of the screen track: stopping this mode (e.g. switching to Movie)
+      // must never end the screen sharing itself.
+      const videoTrack = stream.getVideoTracks()[0].clone();
       const { width = 1280, height = 720 } = videoTrack.getSettings();
 
       // Picture size: at most 960 wide. Chrome needs ~25 ms to make a 960x540 JPEG
@@ -212,11 +258,11 @@
           const processor = new MediaStreamTrackProcessor({ track: videoTrack });
           worker.postMessage({ readable: processor.readable, width: W, height: H }, [processor.readable]);
         } else {
-          const copy = videoTrack.clone();
-          worker.postMessage({ track: copy, width: W, height: H }, [copy]);
+          worker.postMessage({ track: videoTrack, width: W, height: H }, [videoTrack]);
         }
       } catch (err) {
         worker.terminate();
+        videoTrack.stop();
         throw err;
       }
       worker.onmessage = (e) => {
@@ -228,7 +274,7 @@
       try { sound = startSoundSender(); } catch (err) { console.error("no sound in compatibility mode:", err); }
       return {
         ack: () => worker.postMessage({ ack: true }),
-        stop: () => { worker.postMessage({ stop: true }); worker.terminate(); if (sound) sound.stop(); },
+        stop: () => { worker.postMessage({ stop: true }); worker.terminate(); videoTrack.stop(); if (sound) sound.stop(); },
       };
     }
 
@@ -362,9 +408,13 @@
 
     function startMovie(tv) {
       if (pc) { pc.close(); pc = null; }
+      let videoTrack = null, audioTrack = null, worker = null;
       try {
-        const videoTrack = stream.getVideoTracks()[0], audioTrack = stream.getAudioTracks()[0];
-        const worker = new Worker(URL.createObjectURL(new Blob([MOVIE_WORKER], { type: "text/javascript" })));
+        // Copies of the tracks: stopping this mode (e.g. switching to Game) must
+        // never end the screen sharing itself.
+        videoTrack = stream.getVideoTracks()[0].clone();
+        audioTrack = stream.getAudioTracks()[0] ? stream.getAudioTracks()[0].clone() : null;
+        worker = new Worker(URL.createObjectURL(new Blob([MOVIE_WORKER], { type: "text/javascript" })));
         const video = new MediaStreamTrackProcessor({ track: videoTrack }).readable;
         const sound = audioTrack ? new MediaStreamTrackProcessor({ track: audioTrack }).readable : null;
         worker.postMessage({ start: true, video, sound }, sound ? [video, sound] : [video]);
@@ -373,11 +423,25 @@
           if (e.data.error) { console.error(e.data.error); statusEl.textContent = "Video encoder problem: " + e.data.error; return; }
           if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
         };
-        frames = { ack() {}, catchup: (ms) => worker.postMessage({ catchup: ms }), stop: () => { worker.postMessage({ stop: true }); setTimeout(() => worker.terminate(), 300); } };
-        ws.send(JSON.stringify({ type: "stream" }));  // tell the TV to open the live stream
-        statusEl.textContent = "Your screen is on the TV! (movie mode)";
+        frames = {
+          ack() {},
+          catchup: (ms) => worker.postMessage({ catchup: ms }),
+          stop: () => {
+            worker.postMessage({ stop: true });
+            setTimeout(() => worker.terminate(), 300);
+            videoTrack.stop();
+            if (audioTrack) audioTrack.stop();
+          },
+        };
+        ws.send(JSON.stringify({ type: "mode", mode: "movie" }));  // tell the TV to open the live stream
+        statusEl.textContent = "Your screen is on the TV! (🎬 movie mode)" + (audioTrack ? "" : NO_SOUND_HINT);
       } catch (err) {
         console.error(err);
+        // Clean up whatever was started before the problem.
+        if (worker) worker.terminate();
+        if (videoTrack) videoTrack.stop();
+        if (audioTrack) audioTrack.stop();
+        frames = null;
         statusEl.textContent = "This browser can't make video for this TV: " + err.message;
       }
     }
@@ -432,7 +496,7 @@
         }
         if (e.data.start) {
           startVideo(e.data.video).catch(err => postMessage({ error: "video: " + err }));
-          if (e.data.sound) startSound(e.data.sound).catch(err => postMessage({ error: "sound: " + err }));
+          startSound(e.data.sound || null).catch(err => postMessage({ error: "sound: " + err }));
         }
       };
 
@@ -544,9 +608,21 @@
         reader.cancel().catch(() => {});
       }
 
-      async function startSound(readable) {
-        const reader = readable.getReader();
+      async function startSound(readable) {  // readable is null when no sound was shared
         let startUs = 0, samples = 0, rate = 48000, channels = 2;
+        function setUpEncoder(sampleRate, numberOfChannels) {
+          soundEncoder = new AudioEncoder({
+            output: (chunk) => {
+              const t = streamTime(chunk.timestamp);
+              if (t >= 0) stat.soundBytes += send(4, false, t, chunk);  // left out while skipping to catch up
+            },
+            error: (err) => postMessage({ error: "sound encoder: " + err }),
+          });
+          soundEncoder.configure({ codec: "mp4a.40.2", sampleRate, numberOfChannels, bitrate: 128000, aac: { format: "aac" } });
+          if (sampleRate !== 48000) postMessage({ error: "sound is " + sampleRate + " Hz; the TV stream expects 48000" });
+          startUs = performance.now() * 1000;
+          rate = sampleRate; channels = numberOfChannels;
+        }
         const samplesDue = () => (performance.now() * 1000 - startUs) * rate / 1e6;  // how many samples real time says we should have sent
 
         // Chrome may deliver no sound at all while the shared tab is silent. Then
@@ -559,6 +635,7 @@
           const missing = samplesDue() - samples;
           if (missing > rate * 0.1) {
             const n = Math.floor(missing - rate * 0.02);  // fill up to ~20 ms ago
+            if (n <= 0) return;
             const silence = new AudioData({ format: "f32-planar", sampleRate: rate, numberOfFrames: n, numberOfChannels: channels,
                                             timestamp: startUs + samples * 1e6 / rate, data: new Float32Array(n * channels) });
             samples += n;
@@ -567,22 +644,16 @@
           }
         }, 20);
 
+        // No sound shared (e.g. a whole screen without "Also share system audio"):
+        // the TV's players would wait forever for the sound the stream announces,
+        // and stay black. So we send silence the whole time (the filler above does it).
+        if (!readable) { setUpEncoder(48000, 2); return; }
+
+        const reader = readable.getReader();
         while (!stopped) {
           const { value: data, done } = await reader.read();
           if (done) break;
-          if (!soundEncoder) {
-            soundEncoder = new AudioEncoder({
-              output: (chunk) => {
-                const t = streamTime(chunk.timestamp);
-                if (t >= 0) stat.soundBytes += send(4, false, t, chunk);  // left out while skipping to catch up
-              },
-              error: (err) => postMessage({ error: "sound encoder: " + err }),
-            });
-            soundEncoder.configure({ codec: "mp4a.40.2", sampleRate: data.sampleRate, numberOfChannels: data.numberOfChannels, bitrate: 128000, aac: { format: "aac" } });
-            if (data.sampleRate !== 48000) postMessage({ error: "sound is " + data.sampleRate + " Hz; the TV stream expects 48000" });
-            startUs = performance.now() * 1000;
-            rate = data.sampleRate; channels = data.numberOfChannels;
-          }
+          if (!soundEncoder) setUpEncoder(data.sampleRate, data.numberOfChannels);
           // Sound arriving late after a gap we already filled: drop it, so the
           // sound doesn't run ahead of the picture.
           if (samples - samplesDue() > rate * 0.2) { data.close(); continue; }

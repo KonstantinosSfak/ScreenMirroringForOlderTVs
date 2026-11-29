@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -20,6 +21,26 @@ func registerProbe() {
 	})))
 	http.HandleFunc("POST /probe", handleProbeReport)
 	http.HandleFunc("GET /probe/ws", handleProbeWS)
+}
+
+// probeNote adds a line from the server itself to probes.log (page "server"),
+// next to the TV's own reports, e.g. which player asked for the live video and how.
+var probeMu sync.Mutex
+
+func probeNote(from, text string) {
+	line, _ := json.Marshal(map[string]any{
+		"time":   time.Now().Format(time.RFC3339),
+		"from":   from,
+		"report": map[string]any{"page": "server", "log": []string{time.Now().Format("15:04:05.000") + " " + text}},
+	})
+	probeMu.Lock()
+	defer probeMu.Unlock()
+	f, err := os.OpenFile("probes.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Write(append(line, '\n'))
 }
 
 // handleProbeReport saves one report as a line of JSON in probes.log.
