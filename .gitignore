@@ -1,3 +1,7 @@
 # Reports from the TV check page (web/probe.html) — local test data
 probes.log
 web/speed.bin
+
+# Learned per-TV-model settings — local data
+tv-profiles.json
+tv-profiles.json.tmp

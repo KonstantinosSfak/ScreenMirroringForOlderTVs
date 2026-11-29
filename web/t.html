@@ -20,6 +20,7 @@
     <div style="font-size: 28px">On your laptop, open Beam and type this code:</div>
     <div id="code">····</div>
     <div id="status">Connecting…</div>
+    <div id="tvinfo" style="font-size: 24px; opacity: 0.7; margin-top: 40px"></div>
   </div>
   <video id="screen" autoplay></video>
   <canvas id="frames"></canvas>
@@ -400,7 +401,7 @@
     var oipfWanted = location.search.indexOf("video") === -1, oipfFailed = false;
     // "2": a stream without sound once made the JVC wrongly remember a failure.
     try {
-      if (location.search.indexOf("oipf") !== -1) { localStorage.removeItem("beamNoOipf2"); localStorage.removeItem("beamOipfSlow"); }
+      if (location.search.indexOf("oipf") !== -1) { localStorage.removeItem("beamNoOipf2"); localStorage.removeItem("beamOipfFails"); }
       oipfFailed = localStorage.getItem("beamNoOipf2") === "1";
     } catch (e) {}
     function oipfSupported() {
@@ -409,7 +410,7 @@
         return !!(f && f.createVideoMpegObject && (f.isObjectSupported("video/mpeg") || f.isObjectSupported("video/mp2t")));
       } catch (e) { return false; }
     }
-    var av = null, avTimer = null, avPoll = null, avLastState = -1;  // the TV-style player, while used
+    var av = null, avTimer = null, avPoll = null, avLastState = -1, avRetries = 0;  // the TV-style player, while used
     var avTypes = ["video/mpeg", "video/mp2t"], avTypeIndex = 0;
     var sent = { sentMs: -1, lastMs: -1 };  // how much video the server sent to the player (asked every second)
 
@@ -421,8 +422,14 @@
       framesOn = false;
       movieOn = true;
       playingSince = 0; lastCatchup = 0; smoothSince = 0; progress = { time: -1, at: Date.now() }; everMoved = false;
-      var useAv = oipfWanted && !oipfFailed && oipfSupported();
+      var forceOipf = location.search.indexOf("oipf") !== -1;
+      // Only if it failed at least twice on TVs of this model and never worked on any.
+      var mo = modelPlayer("oipf");
+      var modelSaysNo = !forceOipf && !!mo && (mo.failed || 0) >= 2 && !mo.worked;
+      var useAv = oipfWanted && !oipfFailed && !modelSaysNo && oipfSupported();
+      if (modelSaysNo && oipfWanted && !oipfFailed) log("not using the TV-style player: it didn't work on another TV of this model");
       live = loadLive(useAv ? "-oipf" : "");  // each kind of player learns its own safe delay
+      avRetries = 0;
       if (useAv) { startAv(); return; }
       log("opening the live video stream");
       screenEl.src = streamUrl();
@@ -441,6 +448,7 @@
 
     function moviePlaying(size) {
       log("video playing (" + size + ")");
+      if (!playingSince && !av) reportProfile("video", { works: true, target: live.target, floor: live.floor });
       if (!playingSince) playingSince = Date.now();
       showScreen(true);
     }
@@ -490,17 +498,22 @@
             (typeof av.getAvailablePlayTime === "function" ? "available" : "not available") +
             ", speeds " + (av.playSpeeds ? String(av.playSpeeds) : "?"));
         av.play(1);
+        // A normal start takes ~6 s. On the JVC it sometimes stays stuck at
+        // "connecting" for good (about 1 start in 4); a second try then works.
         avTimer = setTimeout(function () {
           if (!av || avLastState === 1) return;
-          // A slow start can also be the stream's fault, so it only counts as "this TV's
-          // player doesn't work" after it happened twice in a row.
-          var slow = 1;
-          try { slow = (parseInt(localStorage.getItem("beamOipfSlow"), 10) || 0) + 1; localStorage.setItem("beamOipfSlow", String(slow)); } catch (e) {}
-          avFailed("it did not start playing within 15 s (state " + av.playState + ", " + slow + " time(s) in a row)", slow >= 2);
-        }, 15000);
+          if (avRetries < 1) {
+            avRetries++;
+            log("TV-style player stuck (state " + av.playState + ") after 10 s: trying it once more");
+            stopAv();
+            startAv();
+            return;
+          }
+          avFailed("it did not start playing within 10 s, twice (state " + av.playState + ")");
+        }, 10000);
         avPoll = setInterval(askSent, 1000);
       } catch (e) {
-        avFailed("could not start it: " + e.message, true);
+        avFailed("could not start it: " + e.message);
       }
     }
 
@@ -520,11 +533,20 @@
     }
 
     // The TV-style player doesn't work (now): use the normal <video> player instead.
-    // remember: also next time on this TV.
-    function avFailed(why, remember) {
-      log("TV-style player doesn't work here (" + why + "): using the normal player" + (remember ? ", also next time" : " this time"));
+    // A failure can also be the stream's fault (no sound shared, the laptop
+    // restarting...), so only after it failed twice in a row do we remember it on
+    // this TV and tell the server about this model.
+    function avFailed(why) {
+      var fails = 1;
+      try { fails = (parseInt(localStorage.getItem("beamOipfFails"), 10) || 0) + 1; localStorage.setItem("beamOipfFails", String(fails)); } catch (e) {}
+      var remember = fails >= 2;
+      log("TV-style player doesn't work here (" + why + ", " + fails + " time(s) in a row): using the normal player" +
+          (remember ? ", also next time" : " this time"));
       oipfFailed = true;
-      if (remember) try { localStorage.setItem("beamNoOipf2", "1"); } catch (e) {}
+      if (remember) {
+        try { localStorage.setItem("beamNoOipf2", "1"); } catch (e) {}
+        reportProfile("oipf", { works: false });
+      }
       if (!movieOn) return;
       stopMovie();
       startMovie();
@@ -539,7 +561,8 @@
       log("TV-style player: " + (names[st] || st) + (st === 6 ? " (error " + av.error + ")" : ""));
       if (st === 1) {
         clearTimeout(avTimer);
-        try { localStorage.removeItem("beamOipfSlow"); } catch (e) {}
+        try { localStorage.removeItem("beamOipfFails"); } catch (e) {}
+        if (!reportedOipfWorks) { reportedOipfWorks = true; reportProfile("oipf", { works: true, target: live.target, floor: live.floor }); }
         moviePlaying("TV-style player");
       }
       else if (st === 4) movieWaiting();
@@ -551,7 +574,7 @@
           return;
         }
         if (playingSince) setTimeout(function () { restartMovie("TV-style player error " + (av ? av.error : "")); }, 1000);
-        else avFailed("error " + av.error, true);
+        else avFailed("error " + av.error);
       } else if (st === 5 && playingSince) restartMovie("TV-style player finished");
     }
 
@@ -609,13 +632,26 @@
     // "3": earlier learning was spoiled by false alarms that are fixed now (still
     // screens sending too little data, and a server restart), so start fresh.
     var liveKey = "beamLive3";
+    var livePlayer = "video";   // "oipf" (TV-style player) or "video"
     var live = loadLive("");    // { target: seconds behind to aim for, floor: lowest target known to be safe }
     function loadLive(kind) {
       liveKey = "beamLive3" + kind;
+      livePlayer = kind ? "oipf" : "video";
+      // 1. What this TV learned itself.
       try { var s = JSON.parse(localStorage.getItem(liveKey)); if (s && s.target > 0) return s; } catch (e) {}
+      // 2. Nothing yet: what other TVs of the same model learned (see "Settings per TV model").
+      var m = modelPlayer(livePlayer);
+      if (m && m.target > 0 && m.floor > 0) {
+        log("starting from this TV model's settings: target " + m.target + " s, safe floor " + m.floor + " s");
+        return { target: m.target, floor: m.floor };
+      }
+      // 3. A safe start for a TV model nobody has seen yet.
       return { target: 1.5, floor: 0.4 };
     }
-    function saveLive() { try { localStorage.setItem(liveKey, JSON.stringify(live)); } catch (e) {} }
+    function saveLive() {
+      try { localStorage.setItem(liveKey, JSON.stringify(live)); } catch (e) {}
+      reportProfile(livePlayer, { target: live.target, floor: live.floor });
+    }
 
     var movieChecks = 0, lastMovieCheck = null, playingSince = 0, lastCatchup = 0, smoothSince = 0, lastStall = 0;
     var progress = { time: -1, at: 0 }, everMoved = false, lastRestart = 0, traceUntil = 0, restartPending = null;
@@ -701,6 +737,241 @@
       log("movie: " + Math.round(behind * 1000) + " ms behind newest (target " + live.target.toFixed(2) + " s, safe floor " + live.floor.toFixed(2) +
           " s), playing at " + speed.toFixed(2) + "x, " + playerInfo());
     }, 1000);
+
+    // ---------------- Settings per TV model ----------------
+    // Each TV learns which video player works and how close to live it can play.
+    // That is remembered on the TV itself, AND on the laptop's server under the
+    // TV's model name (tv-profiles.json). So another TV of the same model starts
+    // with the right settings straight away: no learning, no stalls.
+    var tvModel = null;       // { key, vendor, model, software, hardware, source } once known
+    var modelProfile = null;  // what the server knows about this model ({} = nothing yet)
+    var reportedOipfWorks = false;
+    var tvinfoEl = document.getElementById("tvinfo");
+
+    function modelPlayer(player) {
+      return modelProfile && modelProfile.players && modelProfile.players[player] ? modelProfile.players[player] : null;
+    }
+
+    function showModelInfo() {
+      if (!tvModel) return;
+      var o = modelPlayer("oipf"), v = modelPlayer("video"), known = o || v;
+      var best = o && !((o.failed || 0) >= 2 && !o.worked) && o.target ? o : v && v.target ? v : null;
+      tvinfoEl.innerHTML = "This TV: " + escapeText(tvModel.key) + " · " +
+        (known ? "settings known for this model" + (best ? " (about " + best.target + " s behind)" : "") : "new model: it will learn its settings");
+    }
+    function escapeText(t) { var d = document.createElement("div"); d.appendChild(document.createTextNode(t)); return d.innerHTML; }
+
+    // Tell the server what this TV learned, under its model name.
+    function reportProfile(player, fields) {
+      if (!tvModel) return;
+      var body = { model: tvModel.key, player: player,
+                   info: { vendor: tvModel.vendor || "", model: tvModel.model || "", software: tvModel.software || "",
+                           hardware: tvModel.hardware || "", ua: navigator.userAgent } };
+      for (var k in fields) if (fields.hasOwnProperty(k)) body[k] = fields[k];
+      try {
+        var x = new XMLHttpRequest();
+        x.open("POST", "/tv-profile", true);
+        x.setRequestHeader("Content-Type", "application/json");
+        x.onload = function () { try { if (x.status === 200) { modelProfile = JSON.parse(x.responseText); showModelInfo(); } } catch (e) {} };
+        x.send(JSON.stringify(body));
+      } catch (e) {}
+    }
+
+    identifyTV(function (id) {
+      tvModel = id;
+      log("this TV: " + id.key + " (found via " + id.source + ")");
+      var x = new XMLHttpRequest();
+      x.open("GET", "/tv-profile?model=" + encodeURIComponent(id.key) + "&t=" + Date.now(), true);
+      x.onload = function () {
+        try { modelProfile = x.status === 200 ? JSON.parse(x.responseText) : {}; } catch (e) { modelProfile = {}; }
+        if (modelProfile && modelProfile.players) log("server knows this TV model: " + JSON.stringify(modelProfile.players));
+        showModelInfo();
+      };
+      x.onerror = function () { modelProfile = {}; };
+      x.send();
+    });
+
+    // Which TV is this? Tries, from most to least exact: the OIPF "about this TV"
+    // object (vendorName/modelName, on HbbTV TVs like the JVC), the HbbTV part of
+    // the user agent, LG/Samsung/webOS/Tizen ways, user agent hints, and finally a
+    // shortened user agent ("ua:..."). Calls done(...) once, within 1.2 s.
+    function identifyTV(done) {
+      var finished = false, timer = null, asyncPending = 0, r = {vendor:"", model:"", software:"", hardware:"", source:""};
+      var BAD = /^(|unknown|n\/a|na|null|undefined|none|-|0|vendor|vendorname|model|modelname|tbd|default\w*|\?+)$/i;
+      function clean(s) {
+        try {
+          if (s === null || s === undefined || typeof s === "object" || typeof s === "function") return "";
+          s = String(s).replace(/^\s+|\s+$/g, "").replace(/\s+/g, " ");
+          return BAD.test(s) ? "" : s.substring(0, 60);
+        } catch (e) { return ""; }
+      }
+      function get(o, k) { try { return o ? o[k] : undefined; } catch (e) { return undefined; } }
+      function put(src, v, m, sw, hw) {
+        var got = false;
+        v = clean(v); m = clean(m); sw = clean(sw); hw = clean(hw);
+        if (v && !r.vendor) { r.vendor = v; got = true; }
+        if (m && !r.model) { r.model = m; got = true; }
+        if (sw && !r.software) { r.software = sw; got = true; }
+        if (hw && !r.hardware) { r.hardware = hw; got = true; }
+        if (got) r.source = r.source ? r.source + "+" + src : src;
+      }
+      function uaShort(ua) {
+        try {
+          ua = String(ua || navigator.userAgent || "")
+            .replace(/^Mozilla\/\d+(\.\d+)?\s*/, "")
+            .replace(/\(KHTML,\s*like Gecko\)\s*/g, "")
+            .replace(/AppleWebKit\/[\d.]+\s*/g, "")
+            .replace(/Safari\/[\d.]+\s*/g, "")
+            .replace(/(Chrome|Version)\/(\d+)[\d.]*/g, "$1/$2")
+            .replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+          return ua.substring(0, 80);
+        } catch (e) { return "unknown"; }
+      }
+      function finish() {
+        if (finished) return;
+        finished = true;
+        try { if (timer) clearTimeout(timer); } catch (e) {}
+        var key, v = r.vendor, m = r.model;
+        try {
+          if (v && m) key = (m.toLowerCase().indexOf(v.toLowerCase()) === 0) ? m : v + " " + m;
+          else if (m) key = m;
+          else key = "ua:" + uaShort();
+          if (!m && !v) r.source = r.source || "ua";
+        } catch (e) { key = "ua:unknown"; }
+        var out = {key: key, vendor: r.vendor, model: r.model, software: r.software, hardware: r.hardware, source: r.source || "ua"};
+        try { done(out); } catch (e) {}
+      }
+      function readLocalSystem(cfg, src) {
+        var ls = get(cfg, "localSystem");
+        if (!ls) return;
+        put(src, get(ls, "vendorName"), get(ls, "modelName") || get(ls, "familyName"),
+            get(ls, "softwareVersion"), get(ls, "hardwareVersion"));
+      }
+      function tryOipf() {
+        var cfg, f, o, host;
+        try {
+          f = window.oipfObjectFactory;
+          if (f && typeof f.createConfigurationObject === "function") {
+            cfg = f.createConfigurationObject();
+            readLocalSystem(cfg, "oipf-factory");
+          }
+        } catch (e) {}
+        if (r.model) return;
+        try {
+          if (typeof window.sraf_browser_get_oipf_config_object === "function") {
+            readLocalSystem(window.sraf_browser_get_oipf_config_object(), "oipf-sraf");
+          }
+        } catch (e) {}
+        if (r.model) return;
+        try {
+          o = document.createElement("object");
+          o.setAttribute("type", "application/oipfConfiguration");
+          o.style.cssText = "position:absolute;left:-9999px;width:1px;height:1px;visibility:hidden";
+          host = document.body || document.documentElement;
+          host.appendChild(o);
+          readLocalSystem(o, "oipf-object");
+          host.removeChild(o);
+        } catch (e) {}
+      }
+      function tryHbbtv() {
+        try {
+          var m = /HbbTV\/[\d.]+\s*\(([^)]*)\)/i.exec(navigator.userAgent || "");
+          if (!m) return;
+          var p = m[1].split(";"), i;
+          for (i = 0; i < p.length; i++) p[i] = clean(p[i]);
+          if (p.length >= 3) put("hbbtv-ua", p[1], p[2], p[3], p[4]);
+        } catch (e) {}
+      }
+      function tryNetcast() {
+        var o, host;
+        try {
+          if (!/NetCast/i.test(navigator.userAgent)) return;
+          o = document.createElement("object");
+          o.setAttribute("type", "application/x-netcast-info");
+          host = document.body || document.documentElement;
+          host.appendChild(o);
+          put("netcast", get(o, "manufacturer"), get(o, "model"), get(o, "version"), "");
+          host.removeChild(o);
+        } catch (e) {}
+      }
+      function tryWebOS() {
+        var di, w = window;
+        try {
+          di = get(w.webOSSystem, "deviceInfo") || get(w.PalmSystem, "deviceInfo");
+          if (typeof di === "string") { try { di = JSON.parse(di); } catch (e) { di = null; } }
+          if (di) put("webos", "LG", get(di, "modelName"), get(di, "version"), get(di, "hardwareVersion"));
+        } catch (e) {}
+        try {
+          if (!r.model && w.webOS && typeof w.webOS.deviceInfo === "function") {
+            asyncPending++;
+            w.webOS.deviceInfo(function (d) { put("webos-cb", "LG", get(d, "modelName"), get(d, "version"), ""); asyncDone(); });
+          }
+        } catch (e) {}
+      }
+      function trySamsung() {
+        var w = window, pi;
+        try {
+          pi = get(get(w, "webapis"), "productinfo");
+          if (pi) {
+            var mm = "";
+            try { mm = pi.getRealModel(); } catch (e1) {}
+            if (!clean(mm)) { try { mm = pi.getModel(); } catch (e2) {} }
+            put("samsung-webapis", "Samsung", mm, "", "");
+          }
+        } catch (e) {}
+        try {
+          if (!r.model && w.tizen && w.tizen.systeminfo && w.tizen.systeminfo.getPropertyValue) {
+            asyncPending++;
+            w.tizen.systeminfo.getPropertyValue("BUILD",
+              function (b) { put("tizen-sysinfo", get(b, "manufacturer") || "Samsung", get(b, "model"), get(b, "buildVersion"), ""); asyncDone(); },
+              function () { asyncDone(); });
+          }
+        } catch (e) {}
+      }
+      function tryUaPatterns() {
+        var ua = navigator.userAgent || "", m;
+        try {
+          m = /;\s*([^;)]+?)\s+Build\//.exec(ua);
+          if (m && /Android/i.test(ua)) { put("ua-android", "", m[1], "", ""); return; }
+          if (/CrKey/.test(ua)) { put("ua-chromecast", "Google", "Chromecast", "", ""); return; }
+          m = /\b(Web0S|webOS\.TV-\d{4})/.exec(ua);
+          if (m) { put("ua-webos", "LG", m[1] === "Web0S" ? "" : m[1], "", ""); return; }
+          m = /\b(SonyCEBrowser|BRAVIA[^;)\/]*)/i.exec(ua);
+          if (m) { put("ua-sony", "Sony", "", "", ""); }
+          m = /Tizen\s+([\d.]+)/.exec(ua);
+          if (m) { put("ua-tizen", "Samsung", "", m[1], ""); }
+          if (/VIDAA/i.test(ua)) put("ua-vidaa", "Hisense", "", "", "");
+          else if (/NETTV|Philips/i.test(ua)) put("ua-philips", "Philips", "", "", "");
+        } catch (e) {}
+      }
+      function asyncDone() {
+        asyncPending--;
+        if (asyncPending <= 0 || r.model) finish();
+      }
+      try {
+        timer = setTimeout(finish, 1200);
+        tryOipf();
+        if (!r.model) tryHbbtv();
+        if (!r.model) tryNetcast();
+        if (!r.model) trySamsung();
+        if (!r.model) tryWebOS();
+        if (!r.model) tryUaPatterns();
+        if (r.model || asyncPending <= 0) finish();
+      } catch (e) { finish(); }
+    }
+
+    // For checking on a new TV: the raw "about this TV" values (never the serial
+    // number or device ID: those identify one TV, not a model).
+    (function () {
+      try {
+        var cfg = window.oipfObjectFactory && window.oipfObjectFactory.createConfigurationObject();
+        var ls = cfg && cfg.localSystem, out = [];
+        if (!ls) return;
+        var names = ["vendorName", "modelName", "familyName", "softwareVersion", "hardwareVersion"];
+        for (var i = 0; i < names.length; i++) { var v = "?"; try { v = String(ls[names[i]]); } catch (e) {} out.push(names[i] + "=" + v); }
+        log("TV's own info: " + out.join(", "));
+      } catch (e) { log("TV's own info could not be read: " + e.message); }
+    })();
 
     // The TV remote's on-screen pointer: hide it after 3 seconds without
     // movement, and show it again as soon as it moves or a button is pressed.

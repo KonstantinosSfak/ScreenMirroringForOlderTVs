@@ -448,7 +448,7 @@
 
     function reportMovieStats(s, encoder, size) {
       const line = `laptop movie mode, last 10 s: ${(s.frames / 10).toFixed(1)} frames/s (${size}), video ${Math.round(s.videoBytes * 8 / 10 / 1000)} kbit/s, ` +
-                   `${s.keyframes} keyframes, sound ${Math.round(s.soundBytes * 8 / 10 / 1000)} kbit/s, encoder ${encoder}, tab ${document.hidden ? "hidden" : "visible"}`;
+                   `${s.keyframes} keyframes, sound ${Math.round(s.soundBytes * 8 / 10 / 1000)} kbit/s, encoder ${encoder}, bar check ${s.checkMs || 0} ms, tab ${document.hidden ? "hidden" : "visible"}`;
       fetch("/probe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ page: "sender-movie", log: [line] }) }).catch(() => {});
     }
 
@@ -456,7 +456,8 @@
       let stopped = false, videoEncoder = null, soundEncoder = null, encoderName = "?", videoSize = "?";
       const newStat = () => ({ frames: 0, videoBytes: 0, keyframes: 0, soundBytes: 0 });
       let stat = newStat();
-      setInterval(() => { postMessage({ stat, encoder: encoderName, size: videoSize }); stat = newStat(); }, 10000);
+      setInterval(() => { postMessage({ stat, encoder: encoderName, size: videoSize + (barsCut() ? " (black bars cut)" : "") }); stat = newStat(); }, 10000);
+      let barsCut = () => false;  // set by startVideo
 
       // Catching up with live. The TV's player keeps about 3 s of video in reserve
       // and ignores "jump ahead" and "play faster". So when the TV asks, we leave
@@ -548,6 +549,69 @@
         const step = 1e6 / 30;                     // microseconds between frames at 30 per second
         let due = -Infinity, lastKey = -Infinity;
 
+        // ---- Cutting off black bars (like a TV's "auto zoom") ----
+        // A 16:9 video in fullscreen on a laptop screen of another shape (e.g. 16:10)
+        // has black bars on the laptop already, and the TV would add its own bars
+        // around that: a black frame. Once a second we look at a tiny copy of the
+        // picture. If its edges are black, what's left is TV-shaped (16:9), and that
+        // stays the same for 3 checks, we cut the edges off. As soon as anything shows
+        // in the cut part (e.g. subtitles), the whole picture comes back, and we wait
+        // 30 s before cutting again so it doesn't flicker.
+        const PW = 96, PH = 96;
+        const probe = new OffscreenCanvas(PW, PH), probeCtx = probe.getContext("2d", { willReadFrequently: true });
+        let crop = null, candidate = null, votes = 0, lastCheck = 0, noCropUntil = 0;
+        barsCut = () => !!crop;
+
+        function contentBox(frame) {  // the part that isn't black, in probe pixels (null if all black)
+          probeCtx.drawImage(frame, 0, 0, PW, PH);
+          const px = probeCtx.getImageData(0, 0, PW, PH).data;
+          const bright = (x, y) => { const i = (y * PW + x) * 4; return px[i] > 28 || px[i + 1] > 28 || px[i + 2] > 28; };
+          const rowHas = (y) => { for (let x = 0; x < PW; x++) if (bright(x, y)) return true; return false; };
+          const colHas = (x) => { for (let y = 0; y < PH; y++) if (bright(x, y)) return true; return false; };
+          let top = 0; while (top < PH && !rowHas(top)) top++;
+          if (top === PH) return null;
+          let bottom = PH - 1; while (!rowHas(bottom)) bottom--;
+          let left = 0; while (!colHas(left)) left++;
+          let right = PW - 1; while (!colHas(right)) right--;
+          return { top, bottom, left, right };
+        }
+
+        function checkBars(frame, now) {
+          if (now - lastCheck < 1000) return;
+          lastCheck = now;
+          const t0 = performance.now();
+          let box;
+          try { box = contentBox(frame); } catch (e) { return; }
+          stat.checkMs = Math.max(stat.checkMs || 0, Math.round(performance.now() - t0));
+          const W0 = frame.displayWidth, H0 = frame.displayHeight;
+          if (crop) {
+            if (crop.forW !== W0 || crop.forH !== H0) { crop = null; return; }  // the screen changed: start over
+            // Something showing in the part we cut off: bring the whole picture back.
+            if (box && (box.top < crop.box.top || box.bottom > crop.box.bottom || box.left < crop.box.left || box.right > crop.box.right)) {
+              crop = null; noCropUntil = now + 30000; candidate = null; votes = 0;
+            }
+            return;
+          }
+          if (!box || now < noCropUntil) { candidate = null; votes = 0; return; }
+          // The rectangle to keep, in the frame's pixels: rounded outwards (a thin dark
+          // line may stay, but never any of the picture is cut) and to even numbers.
+          const even = (v) => 2 * Math.round(v / 2);
+          const x = even(Math.floor(box.left * W0 / PW)), y = even(Math.floor(box.top * H0 / PH));
+          const x2 = Math.min(W0, even(Math.ceil((box.right + 1) * W0 / PW))), y2 = Math.min(H0, even(Math.ceil((box.bottom + 1) * H0 / PH)));
+          const w = x2 - x, h = y2 - y;
+          if (w <= 0 || h <= 0 || 1 - (w * h) / (W0 * H0) < 0.03 || w / h < 1.65 || w / h > 1.9) { candidate = null; votes = 0; return; }
+          const same = candidate && candidate.x === x && candidate.y === y && candidate.width === w && candidate.height === h;
+          if (!same) { candidate = { x, y, width: w, height: h }; votes = 1; return; }
+          if (++votes >= 3) crop = { x, y, width: w, height: h, forW: W0, forH: H0, box };
+        }
+
+        // The part of this frame to send: all of it, or without the black bars.
+        function keptRect(frame) {
+          if (!crop || crop.forW !== frame.displayWidth || crop.forH !== frame.displayHeight) return null;
+          const v = frame.visibleRect;
+          return { x: v.x + crop.x, y: v.y + crop.y, width: crop.width, height: crop.height };
+        }
+
         function encode(frame, forceKey) {         // the frame stays ours; the encoder gets a copy with a new time
           const now = performance.now();
           const timestamp = Math.round(now * 1000);  // the same clock as the sound
@@ -556,7 +620,8 @@
           if (afterSkip) afterSkip.keyAsked = true;
           // No copying of the picture itself. If the screen is bigger than the
           // video size, the encoder resizes it on the graphics chip.
-          const out = new VideoFrame(frame, { timestamp });
+          const rect = keptRect(frame);
+          const out = rect ? new VideoFrame(frame, { timestamp, visibleRect: rect }) : new VideoFrame(frame, { timestamp });
           const key = now - lastKey >= 2000 || !!afterSkip || forceKey;  // every 2 s (so the TV can start or recover), after a skip or a resize
           if (key) lastKey = now;
           videoEncoder.encode(out, { keyFrame: key });
@@ -589,9 +654,12 @@
           // First frame, or the shared picture changed size (like YouTube going
           // fullscreen): set the encoder up for the new shape, so nothing gets squashed.
           // The TV gets a keyframe with the new size and adjusts by itself.
+          checkBars(frame, performance.now());
+          const rect = keptRect(frame);
+          const shownW = rect ? rect.width : frame.displayWidth, shownH = rect ? rect.height : frame.displayHeight;
           let resized = false;
-          if (frame.displayWidth !== srcW || frame.displayHeight !== srcH) {
-            srcW = frame.displayWidth; srcH = frame.displayHeight;
+          if (shownW !== srcW || shownH !== srcH) {  // also when black bars are cut off or come back
+            srcW = shownW; srcH = shownH;
             const [W, H] = fitSize(srcW, srcH);
             resizing = true;
             const config = await pickVideoConfig(W, H);

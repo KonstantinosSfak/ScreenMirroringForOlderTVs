@@ -83,6 +83,7 @@ func main() {
 	http.HandleFunc("GET /live/{name}", handleLive)
 	http.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
 	registerProbe()
+	registerProfiles()
 
 	startTURN()
 
