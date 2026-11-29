@@ -1,0 +1,5 @@
+# Store text files with Linux line endings, whichever system edits them.
+* text=auto eol=lf
+
+# Windows scripts need Windows line endings to run.
+*.bat text eol=crlf
