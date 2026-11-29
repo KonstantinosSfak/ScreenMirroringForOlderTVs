@@ -35,6 +35,14 @@
     let stream = null;  // the captured screen
     let answerTimer = null;
 
+    // The relay on the Beam server, used when laptop and TV can't reach each other directly.
+    const turnHost = location.hostname === "localhost" ? "127.0.0.1" : location.hostname;
+    const iceServers = [{
+      urls: [`turn:${turnHost}:3478?transport=udp`, `turn:${turnHost}:3478?transport=tcp`],
+      username: "beam",
+      credential: "beam",
+    }];
+
     shareBtn.addEventListener("click", startSharing);
     stopBtn.addEventListener("click", stopSharing);
 
@@ -59,7 +67,18 @@
 
       // 2. Capture the screen.
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        // suppressLocalAudioPlayback: the shared tab goes quiet on the laptop,
+        // so its sound only plays on the TV (like AirPlay).
+        // The other three turn off "phone call" filters that would spoil music.
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: {
+            suppressLocalAudioPlayback: true,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
       } catch (err) {
         statusEl.textContent = "Sharing was cancelled.";
         return;
@@ -93,7 +112,7 @@
 
     // Make an "offer" (a description of the video we want to send) and send it to the TV.
     async function sendOffer() {
-      const peer = new RTCPeerConnection();
+      const peer = new RTCPeerConnection({ iceServers });
       pc = peer;
       stream.getTracks().forEach((track) => peer.addTrack(track, stream));
 

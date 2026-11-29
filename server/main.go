@@ -33,7 +33,9 @@ func main() {
 	http.HandleFunc("GET /code", handleCode)
 	http.HandleFunc("GET /join/{code}", handleJoin)
 	http.HandleFunc("GET /ws/{code}", handleWS)
-	http.Handle("GET /", http.FileServer(http.Dir("web")))
+	http.Handle("GET /", noCache(http.FileServer(http.Dir("web"))))
+
+	startTURN()
 
 	log.Println("Beam server running. Open http://localhost:8080/sender.html")
 	log.Fatal(http.ListenAndServe(":8080", nil))
@@ -155,6 +157,15 @@ func send(conn *websocket.Conn, msgType int, msg []byte) {
 	if err := conn.WriteMessage(msgType, msg); err != nil {
 		conn.Close()
 	}
+}
+
+// noCache tells browsers (and the TV app) to always check for the newest
+// version of our pages, so an old saved copy is never used by mistake.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // writeJSON sends data back as JSON with the given status number.

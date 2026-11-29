@@ -32,6 +32,14 @@
     let ws = null;  // phone line to the Go server
     let pc = null;  // WebRTC connection to the laptop (carries the video)
 
+    // The relay on the Beam server, used when laptop and TV can't reach each other directly.
+    const turnHost = location.hostname === "localhost" ? "127.0.0.1" : location.hostname;
+    const iceServers = [{
+      urls: [`turn:${turnHost}:3478?transport=udp`, `turn:${turnHost}:3478?transport=tcp`],
+      username: "beam",
+      credential: "beam",
+    }];
+
     start();
 
     async function start() {
@@ -62,7 +70,7 @@
     // We reply with an "answer" that says "OK, send it to me like this".
     async function answerLaptop(offerSdp) {
       if (pc) pc.close();
-      const peer = new RTCPeerConnection();
+      const peer = new RTCPeerConnection({ iceServers });
       pc = peer;
 
       // The video (and sound) will arrive through this.
@@ -83,7 +91,18 @@
       await peer.setLocalDescription(await peer.createAnswer());
       await waitForNetworkInfo(peer);
       if (peer !== pc) return;  // the laptop left or called again while we waited
-      ws.send(JSON.stringify({ type: "answer", sdp: peer.localDescription.sdp }));
+      ws.send(JSON.stringify({ type: "answer", sdp: highQualityAudio(peer.localDescription.sdp) }));
+    }
+
+    // By default WebRTC sends phone-call sound (mono, about 32 kbps).
+    // In our answer we ask the laptop for stereo at 192 kbps instead,
+    // which sounds right for music, videos and games.
+    function highQualityAudio(sdp) {
+      const opus = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/);
+      if (!opus) return sdp;
+      const fmtpLine = new RegExp(`a=fmtp:${opus[1]} (.*)`);
+      return sdp.replace(fmtpLine, (line, params) =>
+        `a=fmtp:${opus[1]} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=192000`);
     }
 
     // WebRTC needs a moment to find this device's network addresses.
@@ -101,8 +120,10 @@
     function showScreen(on) {
       waitingEl.hidden = on;
       screenEl.hidden = !on;
-      soundBtn.hidden = !on || !screenEl.muted;
-      if (!on) {
+      if (on) {
+        turnSoundOn();
+      } else {
+        soundBtn.hidden = true;
         if (pc) pc.close();
         pc = null;
         screenEl.srcObject = null;
@@ -112,7 +133,21 @@
       }
     }
 
-    // Browsers only allow sound after you click something on the page.
+    // Try to play with sound. Inside the Beam TV app this always works.
+    // A normal browser tab may refuse sound until you click on the page,
+    // so then we keep playing silently and show a "Turn sound on" button.
+    async function turnSoundOn() {
+      if (!screenEl.muted) return;
+      screenEl.muted = false;
+      try {
+        await screenEl.play();
+      } catch {
+        screenEl.muted = true;
+        screenEl.play().catch(() => {});
+        soundBtn.hidden = false;
+      }
+    }
+
     soundBtn.addEventListener("click", () => {
       screenEl.muted = false;
       soundBtn.hidden = true;
